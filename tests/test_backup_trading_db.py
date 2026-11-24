@@ -10,6 +10,7 @@ from scripts.backup_trading_db import (
     _BackupProgress,
     backup_database,
     validate_destination,
+    run_supervised_backup,
 )
 
 
@@ -182,6 +183,16 @@ def test_progress_tracker_distinguishes_reset_from_forward_progress():
     assert tracker.max_pages_copied == 40
 
 
+def test_progress_tracker_direct_deadline_check():
+    tracker = _BackupProgress(max_seconds=1e-9, stall_seconds=300)
+    try:
+        tracker.check_deadline()
+    except BackupTimeout:
+        pass
+    else:
+        raise AssertionError("direct deadline check must fail")
+
+
 def test_progress_tracker_deadline():
     tracker = _BackupProgress(max_seconds=1e-9, stall_seconds=300)
     try:
@@ -207,8 +218,8 @@ def test_progress_tracker_stall():
 
 def test_progress_tracker_busy_and_locked_observations():
     tracker = _BackupProgress(max_seconds=30, stall_seconds=300)
-    tracker.observe(1, 100, 100)
-    tracker.observe(2, 100, 100)
+    tracker.observe(sqlite3.SQLITE_BUSY, 100, 100)
+    tracker.observe(sqlite3.SQLITE_LOCKED, 100, 100)
     stats = tracker.snapshot()
     assert stats["busy_observations"] == 1
     assert stats["locked_observations"] == 1
@@ -278,6 +289,75 @@ def test_backup_continuous_wal_writes(tmp_path):
         stop.set()
         thread.join(timeout=5)
         connection.close()
+
+
+def test_supervised_backup_success_and_atomic_promotion(tmp_path):
+    source = tmp_path / "supervised-source.db"
+    destination = tmp_path / "supervised-backup.db"
+    connection = sqlite3.connect(source)
+    connection.executescript(
+        "CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT);"
+        "CREATE TABLE positions(symbol TEXT);"
+        "CREATE TABLE orders(id INTEGER PRIMARY KEY);"
+        "CREATE TABLE order_intents(id INTEGER PRIMARY KEY);"
+        "CREATE TABLE closed_trades(id INTEGER PRIMARY KEY);"
+        "INSERT INTO kv VALUES('key','value');"
+    )
+    connection.commit()
+    connection.close()
+
+    result = run_supervised_backup(
+        source,
+        destination,
+        timeout=5,
+        max_seconds=30,
+        stall_seconds=10,
+        pages=256,
+        sleep=0,
+        termination_grace_seconds=2,
+    )
+
+    assert result["status"] == "OK"
+    assert result["worker_pid"] > 1
+    assert destination.exists()
+    with sqlite3.connect(f"file:{destination}?mode=ro", uri=True) as restored:
+        assert restored.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+        assert restored.execute("SELECT COUNT(*) FROM kv").fetchone()[0] == 1
+    assert not list(destination.parent.glob(destination.name + "*.tmp"))
+    assert not list(destination.parent.glob(destination.name + ".worker-*"))
+
+
+def test_supervised_backup_timeout_preserves_existing_destination(tmp_path):
+    source = tmp_path / "timeout-source.db"
+    destination = tmp_path / "existing-backup.db"
+    destination.write_bytes(b"existing-valid-placeholder")
+    connection = sqlite3.connect(source)
+    connection.executescript(
+        "CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT);"
+        "CREATE TABLE positions(symbol TEXT);"
+        "CREATE TABLE orders(id INTEGER PRIMARY KEY);"
+        "CREATE TABLE order_intents(id INTEGER PRIMARY KEY);"
+        "CREATE TABLE closed_trades(id INTEGER PRIMARY KEY);"
+    )
+    connection.commit()
+    connection.close()
+
+    try:
+        run_supervised_backup(
+            source,
+            destination,
+            timeout=5,
+            max_seconds=1e-9,
+            stall_seconds=1,
+            termination_grace_seconds=0.01,
+        )
+    except BackupTimeout:
+        pass
+    else:
+        raise AssertionError("supervised deadline must fail")
+
+    assert destination.read_bytes() == b"existing-valid-placeholder"
+    assert not list(destination.parent.glob(destination.name + ".worker-*"))
 
 
 def test_backup_database_rejects_missing_source(tmp_path):

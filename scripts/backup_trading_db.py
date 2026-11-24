@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Iterable
 
@@ -48,6 +52,13 @@ class _BackupProgress:
         self.locked_observations = 0
         self.done_observations = 0
 
+    def check_deadline(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise BackupTimeout(
+                f"backup exceeded max_seconds={self.deadline - self.started:g}; "
+                f"diagnostics={self.snapshot()}"
+            )
+
     def snapshot(self) -> dict:
         now = time.monotonic()
         no_progress_for = max(0.0, now - self.last_forward_at)
@@ -67,9 +78,9 @@ class _BackupProgress:
     def observe(self, status: int, remaining: int, total: int) -> None:
         now = time.monotonic()
         self.callback_count += 1
-        if status == 1:
+        if status == sqlite3.SQLITE_BUSY:
             self.busy_observations += 1
-        elif status == 2:
+        elif status == sqlite3.SQLITE_LOCKED:
             self.locked_observations += 1
         elif status == sqlite3.SQLITE_DONE:
             self.done_observations += 1
@@ -120,10 +131,11 @@ def row_counts(connection: sqlite3.Connection, tables: Iterable[str]) -> dict[st
     return result
 
 
-def _dedicated_mount_for(path: Path) -> str | None:
+def _mount_details_for(path: Path) -> tuple[str | None, str | None]:
     """Return the mountpoint containing path, or None if mountinfo is unavailable."""
     resolved = str(path.resolve())
-    best: str | None = None
+    best_mountpoint: str | None = None
+    best_device: str | None = None
     try:
         with open("/proc/self/mountinfo", "r", encoding="utf-8") as mountinfo:
             for line in mountinfo:
@@ -134,11 +146,20 @@ def _dedicated_mount_for(path: Path) -> str | None:
                 except (ValueError, IndexError):
                     continue
                 if resolved == mountpoint or resolved.startswith(mountpoint.rstrip("/") + "/"):
-                    if best is None or len(mountpoint) > len(best):
-                        best = mountpoint
+                    if best_mountpoint is None or len(mountpoint) > len(best_mountpoint):
+                        best_mountpoint = mountpoint
+                        try:
+                            best_device = fields[2]
+                        except IndexError:
+                            best_device = None
     except OSError:
         return None
-    return best
+    return best_mountpoint, best_device
+
+
+def _dedicated_mount_for(path: Path) -> str | None:
+    mountpoint, _device = _mount_details_for(path)
+    return mountpoint
 
 
 def validate_destination(source: Path, destination: Path, *, require_dedicated_mount: bool = False, margin_ratio: float = 0.15) -> dict:
@@ -155,10 +176,15 @@ def validate_destination(source: Path, destination: Path, *, require_dedicated_m
             f"insufficient destination space: available={available} required={required} "
             f"source={source_size} margin_ratio={margin_ratio}"
         )
-    dedicated_mount = _dedicated_mount_for(destination.parent)
-    source_mount = _dedicated_mount_for(source)
+    dedicated_mount, destination_device = _mount_details_for(destination.parent)
+    source_mount, source_device = _mount_details_for(source)
     if require_dedicated_mount:
-        if not dedicated_mount or dedicated_mount == "/" or dedicated_mount == source_mount:
+        if (
+            not dedicated_mount
+            or dedicated_mount == "/"
+            or destination_device == source_device
+            or dedicated_mount == source_mount
+        ):
             raise BackupError(
                 "dedicated mount required; destination is not on a separate mounted volume"
             )
@@ -209,6 +235,7 @@ def backup_database(
         if time.monotonic() >= tracker.deadline:
             raise BackupTimeout("backup deadline reached before SQLite backup started")
         source_connection.backup(destination_connection, pages=pages, progress=progress, sleep=sleep)
+        tracker.check_deadline()
         if time.monotonic() >= tracker.deadline:
             raise BackupTimeout(
                 f"backup deadline reached after SQLite backup call; "
@@ -277,16 +304,197 @@ def backup_database(
         temporary.unlink(missing_ok=True)
 
 
+def worker_backup(source: Path, destination: Path, *, timeout: float, max_seconds: float,
+                  stall_seconds: float, pages: int, sleep: float,
+                  require_dedicated_mount: bool, progress_file: Path,
+                  result_file: Path) -> int:
+    """Worker entrypoint: build and verify artifact, never promote it."""
+    progress_state: dict = {}
+
+    def report_progress(stats: dict) -> None:
+        progress_state.update(stats)
+        progress_state["pid"] = os.getpid()
+        progress_state["updated_at"] = time.time()
+        progress_file.write_text(json.dumps(progress_state), encoding="utf-8")
+
+    try:
+        result = backup_database(
+            source,
+            destination,
+            timeout=timeout,
+            max_seconds=max_seconds,
+            stall_seconds=stall_seconds,
+            pages=pages,
+            sleep=sleep,
+            progress_callback=report_progress,
+            require_dedicated_mount=require_dedicated_mount,
+        )
+        payload = {"status": "OK", "pid": os.getpid(), "result": result}
+    except Exception as exc:  # noqa: BLE001
+        payload = {
+            "status": "FAILED",
+            "pid": os.getpid(),
+            "error": str(exc),
+            "error_type": type(exc).__name__,
+            "progress": progress_state,
+        }
+    result_file.write_text(json.dumps(payload, default=str), encoding="utf-8")
+    return 0 if payload["status"] == "OK" else 1
+
+
+def _terminate_worker(process: subprocess.Popen, grace_seconds: float) -> dict:
+    """Terminate exactly one worker PID, without process-group or broad PID kills."""
+    pid = process.pid
+    if process.poll() is not None:
+        return {"pid": pid, "action": "already_exited", "exit_code": process.returncode}
+    process.terminate()
+    try:
+        exit_code = process.wait(timeout=grace_seconds)
+        return {"pid": pid, "action": "sigterm", "exit_code": exit_code}
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            exit_code = process.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            return {"pid": pid, "action": "sigkill_pending", "exit_code": None}
+        return {"pid": pid, "action": "sigterm_then_sigkill", "exit_code": exit_code}
+
+
+def run_supervised_backup(
+    source: Path,
+    destination: Path,
+    *,
+    timeout: float = 30.0,
+    max_seconds: float = 3600.0,
+    stall_seconds: float = 300.0,
+    pages: int = 4096,
+    sleep: float = 0.05,
+    termination_grace_seconds: float = 5.0,
+    require_dedicated_mount: bool = False,
+) -> dict:
+    """Run backup in a supervised worker and promote only after independent verification."""
+    source = source.resolve()
+    destination = destination.resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    worker_destination = destination.with_name(destination.name + f".worker-{os.getpid()}-{uuid.uuid4().hex}.tmp")
+    result_file = destination.with_name(destination.name + f".worker-result-{uuid.uuid4().hex}.json")
+    progress_file = destination.with_name(destination.name + f".worker-progress-{uuid.uuid4().hex}.json")
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--worker",
+        "--worker-source", str(source),
+        "--worker-destination", str(worker_destination),
+        "--result-file", str(result_file),
+        "--progress-file", str(progress_file),
+        "--timeout", str(timeout),
+        "--max-seconds", str(max_seconds),
+        "--stall-seconds", str(stall_seconds),
+        "--pages", str(pages),
+        "--sleep", str(sleep),
+    ]
+    if require_dedicated_mount:
+        command.append("--require-dedicated-mount")
+
+    started = time.monotonic()
+    process: subprocess.Popen | None = None
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=str(Path(__file__).resolve().parent.parent),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        worker_pid = process.pid
+        while process.poll() is None:
+            elapsed = time.monotonic() - started
+            if elapsed >= max_seconds:
+                termination = _terminate_worker(process, termination_grace_seconds)
+                raise BackupTimeout(
+                    f"supervisor deadline reached; worker_pid={worker_pid}; termination={termination}; "
+                    f"destination={destination}"
+                )
+            time.sleep(0.1)
+
+        exit_code = process.returncode
+        if not result_file.exists():
+            stderr_text = ""
+            if process.stderr is not None:
+                try:
+                    stderr_text = process.stderr.read()
+                except Exception:
+                    stderr_text = ""
+            raise BackupError(
+                f"worker exited without result file; pid={worker_pid} exit_code={exit_code} "
+                f"stderr={stderr_text[-2000:]!r}"
+            )
+        try:
+            payload = json.loads(result_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise BackupError(f"worker returned malformed result; pid={worker_pid}") from exc
+        if exit_code != 0 or payload.get("status") != "OK":
+            raise BackupError(
+                f"worker failed; pid={worker_pid} exit_code={exit_code} "
+                f"error={payload.get('error')} type={payload.get('error_type')}"
+            )
+        if not worker_destination.exists():
+            raise BackupError(f"worker reported success but artifact is missing: {worker_destination}")
+
+        result = payload["result"]
+        worker_destination_resolved = worker_destination.resolve()
+        if worker_destination_resolved == destination.resolve():
+            raise BackupError("worker artifact unexpectedly equals final destination")
+
+        temporary_final = destination.with_name(destination.name + ".tmp")
+        shutil.copy2(worker_destination, temporary_final)
+        temporary_final.chmod(0o600)
+
+        check = sqlite3.connect(f"file:{temporary_final}?mode=ro", uri=True, timeout=timeout)
+        try:
+            if str(check.execute("PRAGMA quick_check(1)").fetchone()[0]) != "ok":
+                raise BackupError("parent final artifact failed integrity check")
+        finally:
+            check.close()
+
+        promoted_sha = sha256(temporary_final)
+        if promoted_sha != result.get("sha256"):
+            raise BackupError("worker SHA-256 mismatch after parent verification")
+
+        os.replace(temporary_final, destination)
+        result["status"] = "OK"
+        result["worker_pid"] = worker_pid
+        result["worker_exit_code"] = exit_code
+        result["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        result["sha256"] = promoted_sha
+        return result
+    finally:
+        if process is not None and process.poll() is None:
+            _terminate_worker(process, termination_grace_seconds)
+        if process is not None and process.stderr is not None:
+            process.stderr.close()
+        for cleanup_path in (worker_destination, destination.with_name(destination.name + ".tmp"), result_file, progress_file):
+            cleanup_path.unlink(missing_ok=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path)
-    parser.add_argument("destination", type=Path)
+    parser.add_argument("source", type=Path, nargs="?")
+    parser.add_argument("destination", type=Path, nargs="?")
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--max-seconds", type=float, default=3600.0)
     parser.add_argument("--stall-seconds", type=float, default=300.0)
     parser.add_argument("--pages", type=int, default=4096)
     parser.add_argument("--sleep", type=float, default=0.05)
     parser.add_argument("--require-dedicated-mount", action="store_true")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-source", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-destination", help=argparse.SUPPRESS)
+    parser.add_argument("--result-file", help=argparse.SUPPRESS)
+    parser.add_argument("--progress-file", help=argparse.SUPPRESS)
+    parser.add_argument("--supervised", action="store_true")
+    parser.add_argument("--termination-grace-seconds", type=float, default=5.0)
+    args = parser.parse_args()
     if args.max_seconds <= 0:
         parser.error("--max-seconds must be positive")
     if args.stall_seconds <= 0:
@@ -295,7 +503,29 @@ def main() -> int:
         parser.error("--pages must be positive")
     if args.sleep < 0:
         parser.error("--sleep must not be negative")
-    args = parser.parse_args()
+    if args.worker:
+        if not args.worker_source or not args.worker_destination:
+            print("BACKUP FAILED: worker source/destination are required", flush=True)
+            return 1
+        source = Path(args.worker_source)
+        destination = Path(args.worker_destination)
+        if not args.result_file:
+            print("BACKUP FAILED: worker result file is required", flush=True)
+            return 1
+        result_file = Path(args.result_file)
+        progress_file = Path(args.progress_file) if args.progress_file else destination.with_name(destination.name + ".progress")
+        return worker_backup(
+            source,
+            destination,
+            timeout=args.timeout,
+            max_seconds=args.max_seconds,
+            stall_seconds=args.stall_seconds,
+            pages=args.pages,
+            sleep=args.sleep,
+            require_dedicated_mount=args.require_dedicated_mount,
+            progress_file=progress_file,
+            result_file=result_file,
+        )
     last_reported = {"percent": -1}
 
     def report_progress(stats: dict) -> None:
