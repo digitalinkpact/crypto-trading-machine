@@ -3,7 +3,14 @@ from __future__ import annotations
 import shutil
 import sqlite3
 
-from scripts.backup_trading_db import BackupError, backup_database
+from scripts.backup_trading_db import (
+    BackupError,
+    BackupStalled,
+    BackupTimeout,
+    _BackupProgress,
+    backup_database,
+    validate_destination,
+)
 
 
 def test_backup_database_creates_verified_atomic_destination(tmp_path):
@@ -163,6 +170,114 @@ def test_failed_backup_preserves_existing_valid_destination(tmp_path):
     else:
         raise AssertionError("missing source must fail")
     assert destination.read_bytes() == b"existing-valid-placeholder"
+
+
+def test_progress_tracker_distinguishes_reset_from_forward_progress():
+    tracker = _BackupProgress(max_seconds=30, stall_seconds=300)
+    tracker.observe(0, 60, 100)
+    assert tracker.pages_copied == 40
+    tracker.observe(0, 90, 100)
+    assert tracker.progress_resets == 1
+    assert tracker.pages_copied == 10
+    assert tracker.max_pages_copied == 40
+
+
+def test_progress_tracker_deadline():
+    tracker = _BackupProgress(max_seconds=1e-9, stall_seconds=300)
+    try:
+        tracker.observe(0, 90, 100)
+    except BackupTimeout:
+        pass
+    else:
+        raise AssertionError("deadline must interrupt progress observation")
+
+
+def test_progress_tracker_stall():
+    import time
+    tracker = _BackupProgress(max_seconds=30, stall_seconds=1e-9)
+    tracker.observe(0, 90, 100)
+    time.sleep(0.01)
+    try:
+        tracker.observe(0, 90, 100)
+    except BackupStalled:
+        pass
+    else:
+        raise AssertionError("stall must be detected")
+
+
+def test_progress_tracker_busy_and_locked_observations():
+    tracker = _BackupProgress(max_seconds=30, stall_seconds=300)
+    tracker.observe(1, 100, 100)
+    tracker.observe(2, 100, 100)
+    stats = tracker.snapshot()
+    assert stats["busy_observations"] == 1
+    assert stats["locked_observations"] == 1
+
+
+def test_destination_validation_rejects_insufficient_free(tmp_path, monkeypatch):
+    source = tmp_path / "source.db"
+    source.write_bytes(b"0" * 1000)
+    destination = tmp_path / "backup.db"
+
+    import scripts.backup_trading_db as backup_module
+    monkeypatch.setattr(backup_module.os, "statvfs", lambda _path: type("S", (), {
+        "f_bavail": 1,
+        "f_frsize": 1,
+    })())
+
+    try:
+        validate_destination(source, destination, margin_ratio=0.15)
+    except BackupError:
+        pass
+    else:
+        raise AssertionError("insufficient free capacity must fail")
+
+
+def test_destination_validation_rejects_root_for_dedicated_mount(tmp_path):
+    source = tmp_path / "source.db"
+    source.write_bytes(b"0" * 1000)
+    destination = tmp_path / "backup.db"
+    try:
+        validate_destination(source, destination, require_dedicated_mount=True)
+    except BackupError:
+        pass
+    else:
+        raise AssertionError("same filesystem must fail dedicated-mount validation")
+
+
+def test_backup_continuous_wal_writes(tmp_path):
+    import threading
+
+    source = tmp_path / "contention.db"
+    destination = tmp_path / "contention-backup.db"
+    connection = sqlite3.connect(source)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.executescript(
+        "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);"
+        "CREATE TABLE positions (symbol TEXT);"
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY);"
+        "CREATE TABLE order_intents (id INTEGER PRIMARY KEY);"
+        "CREATE TABLE closed_trades (id INTEGER PRIMARY KEY);"
+    )
+    connection.commit()
+
+    stop = threading.Event()
+
+    def writer():
+        with sqlite3.connect(source) as writer_connection:
+            while not stop.is_set():
+                writer_connection.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (str(threading.get_ident()), "x"))
+                writer_connection.commit()
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        result = backup_database(source, destination, timeout=5, max_seconds=30, pages=256, sleep=0)
+        assert result["destination_integrity"] == "ok"
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+        connection.close()
 
 
 def test_backup_database_rejects_missing_source(tmp_path):
