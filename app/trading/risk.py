@@ -27,6 +27,7 @@ from decimal import Decimal
 from typing import Optional
 
 from app.config import get_settings
+from app.financial import financial_decimal, live_position_values
 from app.logging_setup import get_logger
 from app.storage import storage
 
@@ -65,6 +66,10 @@ def _put(key: str, value) -> None:
 def update_hwm(symbol: str, price: Decimal) -> Decimal:
     """Track per-position high-water mark for trailing-stop."""
     cur = storage.kv_get(_hwm_key(symbol))
+    if getattr(get_settings(), "ledger_mode", "paper") == "live":
+        price = financial_decimal(price, "risk price", positive=True)
+        if cur is not None:
+            financial_decimal(cur, "high-water mark", positive=True)
     cur_d = Decimal(str(cur)) if cur is not None else Decimal("0")
     new = max(cur_d, price)
     if new != cur_d:
@@ -80,6 +85,10 @@ def update_lwm(symbol: str, price: Decimal) -> Decimal:
     """Track per-position low-water mark — the counterpart to `update_hwm`,
     used to compute MAE (maximum adverse excursion) at close time."""
     cur = storage.kv_get(_lwm_key(symbol))
+    if getattr(get_settings(), "ledger_mode", "paper") == "live":
+        price = financial_decimal(price, "risk price", positive=True)
+        if cur is not None:
+            financial_decimal(cur, "low-water mark", positive=True)
     if cur is None:
         _put(_lwm_key(symbol), str(price))
         return price
@@ -98,6 +107,8 @@ def get_lwm(symbol: str) -> Optional[Decimal]:
     cur = storage.kv_get(_lwm_key(symbol))
     if cur in (None, "None"):
         return None
+    if getattr(get_settings(), "ledger_mode", "paper") == "live":
+        return financial_decimal(cur, "low-water mark", positive=True)
     try:
         return Decimal(str(cur))
     except Exception as e:  # noqa: BLE001
@@ -167,6 +178,8 @@ def get_hwm(symbol: str) -> Optional[Decimal]:
     cur = storage.kv_get(_hwm_key(symbol))
     if cur in (None, "None"):
         return None
+    if getattr(get_settings(), "ledger_mode", "paper") == "live":
+        return financial_decimal(cur, "high-water mark", positive=True)
     try:
         return Decimal(str(cur))
     except Exception as e:  # noqa: BLE001
@@ -218,6 +231,9 @@ def evaluate_exits(
         symbol = pos["symbol"]
         if symbol not in prices:
             continue
+        if pos.get("mode") == "live":
+            live_position_values(pos)
+            financial_decimal(prices[symbol], "risk price", positive=True)
         price = prices[symbol]
         entry = Decimal(str(pos["entry_price"]))
         qty = Decimal(str(pos["qty"]))

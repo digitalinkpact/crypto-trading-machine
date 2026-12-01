@@ -38,7 +38,7 @@ from app.exchange import BinanceUSClient
 from app.exchange.orderbook import analyze_order_book
 from app.logging_setup import get_logger
 from app.regime.btc_regime import compute_btc_regime_score
-from app.signals import SignalAction
+from app.signals import EntryStatus, SignalAction
 from app.storage import storage
 
 log = get_logger(__name__)
@@ -51,6 +51,7 @@ class StrategyDecision:
     score: int
     reasons: list[str]
     indicators: dict[str, Any]
+    entry_status: EntryStatus = EntryStatus.NOT_VALIDATED
 
 
 @dataclass
@@ -295,13 +296,29 @@ class ProfitStreamStrategy:
             "pullback_loose_ready": pullback_loose_ready,
             "pullback_candidate_ready": scored_candidates["pullback_to_ema"].ready,
             "pullback_ready": pullback_ready,
+            "close_confirmation": (
+                len(df_1d) >= 2
+                and float(df_1d.iloc[-1]["close"]) > float(df_1d.iloc[-2]["close"])
+            ),
             "above_ema20": float(last["close"]) > float(last["ema_20"]),
             "btc_alignment": btc_aligned,
             "volume": daily_quote >= s.profitstream_low_volume_quote_min,
             "extension": not extended,
             "news": not near_news,
             "spread": spread_pct is not None and spread_pct <= max_spread_pct,
-            "all_hard_filters": filt_ok and (btc_aligned or not s.btc_alignment_hard_gate),
+            "all_hard_filters": (
+                filt_ok
+                and (btc_aligned or not s.btc_alignment_hard_gate)
+                and len(df_1d) >= 2
+                and float(last["close"]) > float(df_1d.iloc[-2]["close"])
+            ),
+        }
+        close_confirmation = indicators["entry_checks"]["close_confirmation"]
+        indicators["entry_confirmation"] = {
+            "required": "closed_daily_close_above_previous_close",
+            "passed": close_confirmation,
+            "close": float(last["close"]),
+            "previous_close": float(df_1d.iloc[-2]["close"]) if len(df_1d) >= 2 else None,
         }
         btc_score_penalty = 0
         if not btc_aligned:
@@ -382,13 +399,27 @@ class ProfitStreamStrategy:
             reasons.append("position_already_open")
             return StrategyDecision(symbol, SignalAction.HOLD, score, reasons, indicators)
 
-        entry_ready = dip_ready or pullback_ready
-        if entry_ready and filt_ok:
+        entry_setup_ready = dip_ready or pullback_ready
+        if entry_setup_ready and filt_ok and not close_confirmation:
+            reasons.append("entry_confirmation_missing:daily_close_not_above_previous_close")
+            indicators["decision"] = "buy_setup"
+            indicators["entry_status"] = EntryStatus.BUY_SETUP.value
+            return StrategyDecision(
+                symbol, SignalAction.HOLD, score, reasons, indicators,
+                EntryStatus.BUY_SETUP,
+            )
+
+        if entry_setup_ready and filt_ok:
             indicators["decision"] = "buy"
             indicators["entry_strategy"] = (s.entry_strategy if dip_ready else "pullback")
-            return StrategyDecision(symbol, SignalAction.BUY, score, reasons, indicators)
+            indicators["entry_status"] = EntryStatus.BUY_CONFIRMED.value
+            return StrategyDecision(
+                symbol, SignalAction.BUY, score, reasons, indicators,
+                EntryStatus.BUY_CONFIRMED,
+            )
 
         indicators["decision"] = "hold"
+        indicators["entry_status"] = "HOLD"
         return StrategyDecision(symbol, SignalAction.HOLD, score, reasons, indicators)
 
     async def _candles(self, symbol: str, interval: str, limit: int) -> pd.DataFrame:

@@ -110,7 +110,7 @@ def _score(strategy: ProfitStreamStrategy, df: pd.DataFrame, btc_df: pd.DataFram
     return score, (dip_ready or pullback_ready) and filt_ok, dip_ready
 
 
-def _simulate_exit(df: pd.DataFrame, entry_i: int, entry_px: float, cost: float,
+def _simulate_exit(df: pd.DataFrame, entry_i: int, entry_px: float, exit_cost: float,
                    s=None) -> tuple[float, int]:
     """Daily-bar risk ladder. Returns (net return fraction, exit bar index)."""
     s = s or get_settings()
@@ -130,7 +130,7 @@ def _simulate_exit(df: pd.DataFrame, entry_i: int, entry_px: float, cost: float,
         # Conservative: assume the adverse level is hit before any target.
         if low <= floor:
             realized += remaining * (floor / entry_px - 1)
-            return realized - cost, i
+            return realized - exit_cost, i
         if not tp1_done and high >= entry_px * (1 + s.take_profit_1_pct):
             realized += s.take_profit_1_fraction * s.take_profit_1_pct
             remaining -= s.take_profit_1_fraction
@@ -142,7 +142,7 @@ def _simulate_exit(df: pd.DataFrame, entry_i: int, entry_px: float, cost: float,
             tp2_done = True
         hwm = max(hwm, high)
     realized += remaining * (float(df["close"].iloc[last_i]) / entry_px - 1)
-    return realized - cost, last_i
+    return realized - exit_cost, last_i
 
 
 def _metrics(returns: list[float], position_pct: float) -> dict:
@@ -167,8 +167,8 @@ def _metrics(returns: list[float], position_pct: float) -> dict:
     }
 
 
-def run_variant(variant: Variant, frames: dict[str, pd.DataFrame], cost: float,
-                split: pd.Timestamp) -> dict:
+def run_variant(variant: Variant, frames: dict[str, pd.DataFrame], exit_cost: float,
+                entry_slippage: float, split: pd.Timestamp) -> dict:
     base = get_settings()
     settings = base.model_copy(update=variant.settings)
     original: Callable = strategy_module.get_settings
@@ -180,8 +180,9 @@ def run_variant(variant: Variant, frames: dict[str, pd.DataFrame], cost: float,
         held_until: dict[str, pd.Timestamp] = {}
         trades: list[tuple[pd.Timestamp, float, int]] = []
         best_scores: list[int] = []
-        stats = {"days": 0, "score_ge_threshold": 0, "blocked_market": 0,
-                 "blocked_strong_bull": 0, "blocked_breadth": 0, "regime_ge2_days": 0}
+        stats = {"days": 0, "score_ge_threshold": 0, "blocked_entry_confirmation": 0,
+                 "blocked_market": 0, "blocked_strong_bull": 0, "blocked_breadth": 0,
+                 "regime_ge2_days": 0}
         for d in dates:
             btc_slice = btc.loc[:d]
             regime = compute_btc_regime_score(btc_slice).score
@@ -202,6 +203,9 @@ def run_variant(variant: Variant, frames: dict[str, pd.DataFrame], cost: float,
                 if not ready or score < variant.threshold:
                     continue
                 stats["score_ge_threshold"] += 1
+                if i < 1 or float(f["close"].iloc[i]) <= float(f["close"].iloc[i - 1]):
+                    stats["blocked_entry_confirmation"] += 1
+                    continue
                 if variant.market_gate and regime < 0:
                     stats["blocked_market"] += 1
                     continue
@@ -211,8 +215,8 @@ def run_variant(variant: Variant, frames: dict[str, pd.DataFrame], cost: float,
                 if variant.breadth_gate and not breadth_ok:
                     stats["blocked_breadth"] += 1
                     continue
-                entry_px = float(f["open"].iloc[i + 1]) * (1 + cost / 2)
-                ret, exit_i = _simulate_exit(f, i + 1, entry_px, cost, settings)
+                entry_px = float(f["open"].iloc[i + 1]) * (1 + entry_slippage)
+                ret, exit_i = _simulate_exit(f, i + 1, entry_px, exit_cost, settings)
                 held_until[sym] = f.index[exit_i]
                 trades.append((d, ret, regime))
         ins = [r for d, r, _ in trades if d < split]
@@ -258,13 +262,16 @@ def main() -> None:
     btc = frames["BTCUSDT"]
     dates = btc.index[260:]
     split = dates[int(len(dates) * (1 - args.oos_fraction))]
-    cost = 2 * (args.fee + args.slippage)
+    round_trip_cost = 2 * (args.fee + args.slippage)
+    exit_cost = 2 * args.fee + args.slippage
     print(f"symbols={len(frames)} days={len(dates)} {dates[0].date()}..{dates[-1].date()} "
-          f"OOS from {split.date()} round-trip cost={cost:.2%}")
+          f"OOS from {split.date()} round-trip cost={round_trip_cost:.2%}")
     for variant in VARIANTS:
-        res = run_variant(variant, frames, cost, split)
+        res = run_variant(variant, frames, exit_cost, args.slippage, split)
         print(f"\n[{res['variant']}] regime>=2 days={res['regime_ge2_days']}/{res['days']} "
-              f"setups>=thr={res['score_ge_threshold']} blocked market={res['blocked_market']} "
+              f"setups>=thr={res['score_ge_threshold']} "
+              f"blocked confirmation={res['blocked_entry_confirmation']} "
+              f"market={res['blocked_market']} "
               f"strong_bull={res['blocked_strong_bull']} breadth={res['blocked_breadth']}")
         print(f"   scores: max={res['score_max']} >=70:{res['score_ge70']} >=80:{res['score_ge80']} "
               f"of {res['score_evals']} symbol-days")

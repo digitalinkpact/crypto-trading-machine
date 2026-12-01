@@ -238,3 +238,42 @@ def test_halt_state_seeding_never_overwrites_existing_or_corrupt_rows():
     assert main.storage.kv_get("drawdown_halt") == {"active": True, "reason": "tripped"}
     assert main.storage.kv_get("tick_protection") is None
     assert main.storage.kv_get("emergency_halt")["active"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "value", "expected_reason"),
+    (
+        ("drawdown_halt", {}, "safety_state_corrupt:drawdown_halt"),
+        ("emergency_halt", {"active": "yes"}, "safety_state_corrupt:emergency_halt"),
+        ("tick_protection", {"active": None}, "safety_state_corrupt:tick_protection"),
+    ),
+)
+async def test_final_live_buy_gate_rejects_missing_or_non_boolean_active(
+    monkeypatch, key, value, expected_reason
+):
+    import app.trading.autopilot as autopilot_module
+    from app.trading.autopilot import Autopilot
+
+    ap = Autopilot()
+    ap.state.mode = "live"
+    ap.state.running = True
+    ap.state.starting_balance_usdt = 100
+
+    values = {
+        "drawdown_halt": {"active": False},
+        "emergency_halt": {"active": False},
+        "tick_protection": {"active": False},
+    }
+    values[key] = value
+    monkeypatch.setattr(autopilot_module.filters, "_loaded", True)
+    monkeypatch.setattr(autopilot_module.storage, "kv_get", lambda name: values.get(name))
+    monkeypatch.setattr(
+        autopilot_module,
+        "get_settings",
+        lambda: type("S", (), {"live_buys_enabled": True})(),
+    )
+
+    allowed, reason, _ = await ap._final_live_buy_safety_check(symbol="BTCUSDT", qty=1)
+    assert allowed is False
+    assert reason == expected_reason

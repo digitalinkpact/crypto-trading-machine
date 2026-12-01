@@ -17,8 +17,10 @@ import asyncio
 from contextvars import Context
 import hashlib
 import json
+import math
 import os
 import subprocess
+import sys
 import time
 import uuid
 from collections import Counter
@@ -30,20 +32,32 @@ from typing import Optional
 from app.agents import run_all_agents
 from app.config import Timeframe, get_settings
 from app.exchange import BinanceUSClient, Order, OrderSide, OrderStatus, OrderType
+from app.exchange.client import InvalidOrderResponse
 from app.exchange.derivatives import derivatives
 from app.exchange.filters import filters
 from app.exchange.orderbook import liquidity_gate
 from app.exchange.ws_stream import live_prices
 from app.exchange.telemetry import exchange_telemetry
+from app.financial import (
+    balance_map, exchange_asset_balance, exchange_balance_maps, financial_decimal,
+    live_position_values, validate_live_snapshot,
+)
 from app.logging_setup import get_logger
 from app.regime import online_regime
-from app.signals import SignalAction
+from app.signals import EntryStatus, SignalAction
 from app.storage import storage
+from app.storage.db import (
+    LIVE_BUY_RECONCILIATION_LOCK,
+    managed_position_lock_name,
+)
 from app.trading.audit import trade_audit_logger
 from app.trading import risk
 from app.trading.paper import paper_exchange
 from app.trading.portfolio import portfolio_snapshot
 from app.trading.risk_manager import RiskManager
+from app.trading.execution_context import (
+    PositionGuard, position_guards, position_is_quarantined, quarantine_position,
+)
 
 log = get_logger(__name__)
 
@@ -57,6 +71,7 @@ _CIRCUIT_BREAKER_FAILURE_KEY = "circuit_breaker_check_failed"
 _FILTERS_HALT_KEY = "exchange_filters_unavailable"
 _ML_GATE_HALT_KEY = "ml_gate_unavailable"
 LAST_COMPLETED_TICK_KEY = "autopilot_last_completed_tick"
+MANAGED_LIQUIDATION_CONFIRMATION = "LIQUIDATE MANAGED POSITIONS"
 
 
 def _net_buy_position_qty(
@@ -150,7 +165,7 @@ def _parse_dt(v: Optional[str]) -> Optional[datetime]:
         return None
     try:
         return datetime.fromisoformat(v)
-    except ValueError:
+    except (TypeError, ValueError):
         return None
 
 
@@ -176,6 +191,50 @@ def _jsonable(value):
     if isinstance(value, (list, tuple)):
         return [_jsonable(v) for v in value]
     return value
+
+
+def _agent_names(value) -> set[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return set()
+    if not isinstance(value, (list, tuple, set)):
+        return set()
+    return {str(agent) for agent in value}
+
+
+def _has_profitstream_buy_order(
+    order_history: list[dict], symbol: str, entry_ts: str | None,
+) -> bool:
+    position_entry = _parse_dt(entry_ts)
+    if position_entry is None:
+        return False
+    if position_entry.tzinfo is None:
+        position_entry = position_entry.replace(tzinfo=timezone.utc)
+    for order in order_history:
+        if (
+            order.get("mode") != "live"
+            or order.get("symbol") != symbol
+            or order.get("side") != "BUY"
+            or order.get("status") not in {"FILLED", "PARTIALLY_FILLED", "EXPIRED", "CANCELED"}
+            or "profitstream_strategy" not in _agent_names(order.get("agents"))
+        ):
+            continue
+        try:
+            order_time = _parse_dt(order.get("ts"))
+            if order_time is None:
+                continue
+            if order_time.tzinfo is None:
+                order_time = order_time.replace(tzinfo=timezone.utc)
+            if (
+                Decimal(str(order.get("filled_qty") or 0)) > 0
+                and abs((order_time - position_entry).total_seconds()) <= 5
+            ):
+                return True
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+    return False
 
 
 def _active_revision() -> str:
@@ -257,12 +316,12 @@ class Autopilot:
         if not getattr(get_settings(), "emergency_halt_enabled", True):
             return None
         halt = storage.kv_get("emergency_halt") or {}
-        if isinstance(halt, dict) and halt.get("active"):
+        if isinstance(halt, dict) and isinstance(halt.get("active"), bool) and halt["active"]:
             level = halt.get("level") or "new_entries_blocked"
             reason = halt.get("reason") or "watchdog emergency halt"
             return f"emergency_halt:{level}:{reason}"
         tick_protection = storage.kv_get("tick_protection") or {}
-        if isinstance(tick_protection, dict) and tick_protection.get("active"):
+        if isinstance(tick_protection, dict) and isinstance(tick_protection.get("active"), bool) and tick_protection["active"]:
             reason = tick_protection.get("reason") or "stale_tick_protection"
             return f"tick_protection:{reason}"
         return None
@@ -287,6 +346,8 @@ class Autopilot:
         # Capture baseline portfolio value.
         try:
             snap = await portfolio_snapshot(mode=self.state.mode)
+            if self.state.mode == "live":
+                validate_live_snapshot(snap)
             self.state.starting_balance_usdt = snap["total_usdt"]
             self._clear_entry_safety_halt(_BASELINE_HALT_KEY)
         except Exception as exc:  # noqa: BLE001
@@ -323,25 +384,396 @@ class Autopilot:
         except Exception as exc:  # noqa: BLE001
             log.exception("autopilot initial tick failed: %s", exc)
 
-    async def stop_and_liquidate(self) -> AutopilotState:
-        """Stop the loop AND market-sell every non-USDT balance back to USDT."""
+    async def stop(self) -> AutopilotState:
+        """Stop strategy ticks while leaving open positions under risk management."""
         self.state.running = False
-        self.state.last_action = "stopping"
-        self._save()
-        try:
-            if self.state.mode == "paper":
-                await paper_exchange.liquidate_all()
-            else:
-                client = BinanceUSClient()
-                await client.liquidate_all()
-            self.state.last_action = f"stopped & liquidated ({self.state.mode})"
-            log.warning("AUTOPILOT STOPPED — liquidated to USDT (%s)", self.state.mode)
-        except Exception as exc:  # noqa: BLE001
-            self.state.last_error = str(exc)
-            self.state.last_action = "stopped (liquidate FAILED)"
-            log.exception("Liquidation failed: %s", exc)
+        self.state.last_action = "stopped; open positions remain under risk management"
+        self.state.last_error = ""
+        log.warning("AUTOPILOT STOPPED — existing positions remain under risk management")
         self._save()
         return self.state
+
+    async def liquidate_managed_positions(self, *, confirmation: str) -> dict:
+        if confirmation != MANAGED_LIQUIDATION_CONFIRMATION or self.state.running:
+            return await self._liquidate_managed_positions_locked(confirmation=confirmation)
+
+        lock_name = "autopilot_tick"
+        lock_owner = f"{self._owner}-liquidation-{uuid.uuid4().hex[:8]}"
+        try:
+            acquired = storage.try_acquire_lock(
+                lock_name,
+                ttl_seconds=max(
+                    300,
+                    int(getattr(get_settings(), "autopilot_tick_timeout_seconds", 50)) + 30,
+                ),
+                owner=lock_owner,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("managed liquidation could not acquire the autopilot tick lock")
+            return self._managed_liquidation_blocked(
+                f"tick lock unavailable: {type(exc).__name__}"
+            )
+        if not acquired:
+            return self._managed_liquidation_blocked(
+                "an autopilot tick is active or another process owns the tick lock"
+            )
+
+        try:
+            if self._lock.locked():
+                return self._managed_liquidation_blocked(
+                    "an in-process autopilot tick is still active"
+                )
+            async with self._lock:
+                return await self._liquidate_managed_positions_locked(
+                    confirmation=confirmation
+                )
+        finally:
+            storage.release_lock(lock_name, owner=lock_owner)
+
+    def _managed_liquidation_blocked(self, reason: str) -> dict:
+        self.state.last_action = f"managed liquidation blocked: {reason}"
+        self.state.last_error = reason
+        self._save()
+        return {
+            "status": "blocked",
+            "liquidated": [],
+            "partial_fills": [],
+            "failures": [{"symbol": "ALL", "reason": reason}],
+        }
+
+    def _acquire_managed_position_guard(
+        self, symbol: str, purpose: str
+    ) -> tuple[bool, str, str]:
+        name = managed_position_lock_name(symbol, "live")
+        owner = f"{os.getpid()}-{purpose}-{uuid.uuid4().hex}"
+        acquired = storage.try_acquire_lock(name, ttl_seconds=300.0, owner=owner)
+        if acquired:
+            guards = dict(position_guards.get() or {})
+            guards[symbol.upper()] = PositionGuard(storage, name, owner)
+            position_guards.set(guards)
+        return acquired, name, owner
+
+    def _release_managed_position_guard(self, name: str, owner: str) -> None:
+        guards = dict(position_guards.get() or {})
+        symbol = name.rsplit(":", 1)[-1]
+        guard = guards.get(symbol)
+        if guard is None or guard.name != name or guard.owner != owner:
+            log.critical("managed-position lock ownership context missing for %s", symbol)
+            return
+        try:
+            if isinstance(sys.exception(), asyncio.CancelledError) and not guard.quarantined:
+                guard.quarantine("managed-position operation cancelled")
+            if not guard.quarantined:
+                storage.release_lock(name, owner=owner)
+        finally:
+            guards.pop(symbol, None)
+            position_guards.set(guards)
+
+    async def _liquidate_managed_positions_locked(self, *, confirmation: str) -> dict:
+        """Sell only fully reconciled, ProfitStream-owned live positions."""
+        report = {"status": "blocked", "liquidated": [], "partial_fills": [], "failures": []}
+
+        def finish(status: str) -> dict:
+            report["status"] = status
+            self.state.last_action = (
+                f"managed liquidation {status}: {len(report['liquidated'])} sold, "
+                f"{len(report['failures'])} failed"
+            )
+            self.state.last_error = "; ".join(
+                f"{item['symbol']}: {item['reason']}" for item in report["failures"]
+            )
+            self._save()
+            return report
+
+        if confirmation != MANAGED_LIQUIDATION_CONFIRMATION:
+            report["failures"].append({"symbol": "ALL", "reason": "explicit confirmation required"})
+            return report
+        if self.state.running:
+            report["failures"].append({"symbol": "ALL", "reason": "stop strategy ticks first"})
+            return report
+        settings = get_settings()
+        if self.state.mode != "live" or settings.ledger_mode != "live":
+            report["failures"].append({"symbol": "ALL", "reason": "live mode required"})
+            return finish("failed")
+
+        positions = [
+            position for position in storage.all_positions()
+            if position.get("mode") == "live"
+        ]
+        if not positions:
+            return finish("no_managed_positions")
+
+        try:
+            await filters.load()
+            if not filters.loaded:
+                raise RuntimeError("exchange filters unavailable")
+            client = BinanceUSClient()
+            order_history = storage.recent_orders(limit=1000, mode="live")
+        except Exception as exc:  # noqa: BLE001
+            log.exception("managed liquidation preflight failed")
+            report["failures"].append({
+                "symbol": "ALL",
+                "reason": f"preflight failed: {type(exc).__name__}",
+            })
+            return finish("failed")
+
+        for candidate in positions:
+            symbol = str(candidate.get("symbol") or "").upper()
+            owner_agents = _agent_names(candidate.get("agents"))
+            strategy = str(candidate.get("entry_strategy") or "").strip()
+            has_profitstream_fill = _has_profitstream_buy_order(
+                order_history, symbol, candidate.get("entry_ts")
+            )
+            if (
+                not symbol.endswith("USDT")
+                or "profitstream_strategy" not in owner_agents
+                or not strategy
+                or not has_profitstream_fill
+            ):
+                report["failures"].append({
+                    "symbol": symbol or "UNKNOWN",
+                    "reason": "ProfitStream position ownership is unverified",
+                })
+                log.error("managed liquidation skipped %s: position ownership is unverified", symbol)
+                continue
+
+            try:
+                position_lock_acquired, position_lock_name, position_lock_owner = (
+                    self._acquire_managed_position_guard(symbol, "liquidation")
+                )
+            except Exception as exc:  # noqa: BLE001
+                report["failures"].append({
+                    "symbol": symbol,
+                    "reason": f"managed-position lock failed: {type(exc).__name__}",
+                })
+                continue
+            if not position_lock_acquired:
+                report["failures"].append({
+                    "symbol": symbol,
+                    "reason": "protective-stop or risk operation is active",
+                })
+                continue
+
+            lock_name = f"order:live:{symbol}:SELL"
+            lock_owner = f"{self._owner}-{uuid.uuid4().hex[:8]}"
+            try:
+                if not storage.try_acquire_lock(lock_name, ttl_seconds=300.0, owner=lock_owner):
+                    self._release_managed_position_guard(
+                        position_lock_name, owner=position_lock_owner
+                    )
+                    report["failures"].append({"symbol": symbol, "reason": "SELL order lock is busy"})
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self._release_managed_position_guard(
+                        position_lock_name, owner=position_lock_owner
+                    )
+                except Exception:
+                    log.exception("managed-position lock release failed for %s", symbol)
+                report["failures"].append({
+                    "symbol": symbol,
+                    "reason": f"SELL order lock failed: {type(exc).__name__}",
+                })
+                continue
+
+            submission_started = False
+            abort_after_current = False
+            try:
+                position = storage.get_position(symbol, mode="live")
+                if not position or position.get("mode") != "live":
+                    report["failures"].append({"symbol": symbol, "reason": "managed position is missing"})
+                    continue
+                quantity, _entry_price = live_position_values(position)
+                if (
+                    quantity <= 0
+                    or "profitstream_strategy" not in _agent_names(position.get("agents"))
+                    or not str(position.get("entry_strategy") or "").strip()
+                    or position.get("entry_ts") != candidate.get("entry_ts")
+                    or not _has_profitstream_buy_order(
+                        order_history, symbol, position.get("entry_ts")
+                    )
+                ):
+                    report["failures"].append({
+                        "symbol": symbol,
+                        "reason": "current position ownership or quantity is invalid",
+                    })
+                    continue
+
+                unresolved = [
+                    intent for intent in storage.pending_order_intents("live")
+                    if intent.get("symbol") == symbol
+                ]
+                if unresolved:
+                    report["failures"].append({
+                        "symbol": symbol,
+                        "reason": "unresolved local order intent",
+                    })
+                    continue
+                if self._stop_allowed(symbol):
+                    stop_state, _stop_order = await self._protective_stop_manager().inspect(
+                        symbol, str(position.get("entry_ts") or "")
+                    )
+                    if stop_state not in {"canceled", "absent"}:
+                        if stop_state in {"ambiguous", "partial", "filled"}:
+                            quarantine_position(symbol, f"protective stop state: {stop_state}")
+                        report["failures"].append({
+                            "symbol": symbol,
+                            "reason": f"protective-stop state is {stop_state}",
+                        })
+                        continue
+
+                account = await client.account()
+                if not isinstance(account, dict) or not isinstance(account.get("balances"), list):
+                    quarantine_position(symbol, "liquidation account balances unavailable")
+                    report["failures"].append({"symbol": symbol, "reason": "account balances unavailable"})
+                    continue
+                if account.get("canTrade") is not True:
+                    report["failures"].append({"symbol": symbol, "reason": "exchange account cannot trade"})
+                    continue
+                base_asset = symbol.removesuffix("USDT")
+                try:
+                    totals, available = exchange_balance_maps(account)
+                except ValueError as exc:
+                    quarantine_position(symbol, "liquidation balance invalid")
+                    report["failures"].append({
+                        "symbol": symbol, "reason": f"exchange balance is invalid: {exc}",
+                    })
+                    continue
+                if base_asset not in totals:
+                    quarantine_position(symbol, "liquidation balance missing or ambiguous")
+                    report["failures"].append({"symbol": symbol, "reason": "exchange balance is missing or ambiguous"})
+                    continue
+                free = available[base_asset]
+                locked = totals[base_asset] - free
+                if free != quantity or locked != 0:
+                    quarantine_position(symbol, "liquidation balance mismatch")
+                    report["failures"].append({
+                        "symbol": symbol,
+                        "reason": (
+                            f"balance mismatch: managed={quantity}, free={free}, locked={locked}"
+                        ),
+                    })
+                    continue
+
+                open_orders = await client.open_orders(symbol)
+                if not isinstance(open_orders, list):
+                    quarantine_position(symbol, "liquidation open orders unavailable")
+                    report["failures"].append({"symbol": symbol, "reason": "open orders unavailable"})
+                    continue
+                if open_orders:
+                    report["failures"].append({
+                        "symbol": symbol,
+                        "reason": "open exchange order exists; protective/order state preserved",
+                    })
+                    continue
+
+                if not filters.is_listed(symbol):
+                    report["failures"].append({"symbol": symbol, "reason": "symbol filters/listing unavailable"})
+                    continue
+                price = await self._price(symbol)
+                sell_quantity = filters.round_qty(symbol, quantity)
+                if sell_quantity <= 0 or not filters.meets_min(symbol, sell_quantity, price):
+                    report["failures"].append({"symbol": symbol, "reason": "managed position is dust or below exchange minimum"})
+                    continue
+
+                submission_started = True
+                order = await self._submit_locked(
+                    symbol,
+                    OrderSide.SELL,
+                    sell_quantity,
+                    ["profitstream_strategy", "exit:operator_liquidation"],
+                    entry_strategy=str(position.get("entry_strategy") or ""),
+                )
+                filled = order.filled_quantity if order else Decimal("0")
+                if (
+                    order is not None
+                    and filled > 0
+                    and (order.status is not OrderStatus.FILLED or filled != sell_quantity)
+                ):
+                    report["partial_fills"].append({
+                        "symbol": symbol,
+                        "quantity": str(filled),
+                        "client_order_id": order.client_order_id,
+                        "status": order.status.value,
+                    })
+                if (
+                    order is None
+                    or order.status is not OrderStatus.FILLED
+                    or filled != sell_quantity
+                ):
+                    quarantine_position(
+                        symbol, "liquidation outcome unresolved or partial",
+                        order.client_order_id if order else None,
+                    )
+                    report["failures"].append({
+                        "symbol": symbol,
+                        "reason": (
+                            "sell outcome unresolved or partial; no retry attempted "
+                            f"(requested={sell_quantity}, filled={filled})"
+                        ),
+                    })
+                    break
+
+                updated_position = storage.get_position(symbol, mode="live")
+                remaining = (
+                    Decimal(str(updated_position.get("qty") or 0))
+                    if updated_position else Decimal("0")
+                )
+                expected_remaining = quantity - filled
+                # SQLite stores position quantities as REAL, so compare with a
+                # tiny representation tolerance rather than rejecting float noise.
+                tolerance = max(
+                    Decimal("1e-12"),
+                    abs(expected_remaining) * Decimal("1e-12"),
+                )
+                if abs(remaining - expected_remaining) > tolerance:
+                    report["failures"].append({
+                        "symbol": symbol,
+                        "reason": (
+                            "filled sell was not reconciled to the managed position "
+                            f"(expected_remaining={expected_remaining}, actual_remaining={remaining})"
+                        ),
+                    })
+                    break
+                report["liquidated"].append({
+                    "symbol": symbol,
+                    "quantity": str(filled),
+                    "client_order_id": order.client_order_id,
+                })
+                if filled != quantity:
+                    report["failures"].append({
+                        "symbol": symbol,
+                        "reason": f"unsellable residual remains: {quantity - filled}",
+                    })
+            except Exception as exc:  # noqa: BLE001
+                quarantine_position(symbol, f"liquidation failed: {type(exc).__name__}")
+                log.exception("managed liquidation failed for %s", symbol)
+                report["failures"].append({
+                    "symbol": symbol,
+                    "reason": f"operation failed: {type(exc).__name__}",
+                })
+                abort_after_current = submission_started
+            finally:
+                try:
+                    storage.release_lock(lock_name, owner=lock_owner)
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("managed liquidation lock release failed for %s", symbol)
+                    report["failures"].append({
+                        "symbol": symbol,
+                        "reason": f"order lock release failed: {type(exc).__name__}",
+                    })
+                try:
+                    self._release_managed_position_guard(position_lock_name, owner=position_lock_owner)
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("managed-position lock release failed for %s", symbol)
+                    report["failures"].append({
+                        "symbol": symbol,
+                        "reason": f"managed-position lock release failed: {type(exc).__name__}",
+                    })
+            if abort_after_current:
+                break
+
+        return finish("completed" if report["liquidated"] and not report["failures"] else "failed")
 
     # ── scheduled tick ─────────────────────────────────────────────────
     async def tick(self, *, source: str = "scheduled", requested_by: int | None = None) -> dict:
@@ -560,6 +992,53 @@ class Autopilot:
                 storage.release_lock("autopilot_tick", owner=self._owner)
 
     # ── risk gates ─────────────────────────────────────────────────────
+    def _halt_entries_for_unverified_exit_inputs(self) -> None:
+        try:
+            from app.trading import watchdog
+
+            watchdog.trigger_emergency_halt(
+                "risk exits could not verify exchange balances",
+                level="new_entries_blocked",
+            )
+        except Exception as halt_exc:  # noqa: BLE001
+            log.error("failed to engage halt after balance verification failure: %s", halt_exc)
+
+    async def _live_exit_balances(
+        self, bases: set[str]
+    ) -> tuple[dict[str, tuple[Decimal, Decimal]], dict[str, str], Exception | None]:
+        """Verified (total, free) balances per base asset for LIVE protective exits.
+
+        The strict whole-account snapshot is used when it validates (absent assets
+        then mean a verified zero). If it fails, each requested asset is validated
+        in isolation from the raw account payload so one unrelated bad holding
+        cannot suppress exits for other positions; assets that cannot be verified
+        are returned in ``invalid`` and must not be traded. Returns
+        ``(verified, invalid, account_snapshot_error)``; account fetch failures raise.
+        """
+        try:
+            snap = await portfolio_snapshot(mode="live")
+            validate_live_snapshot(snap)
+            total = balance_map(snap.get("all_balances"), "total balances")
+            free = balance_map(snap.get("free_balances"), "free balances")
+            if set(total) != set(free) or any(
+                free[asset] > qty for asset, qty in total.items()
+            ):
+                raise ValueError("contradictory risk-loop balances")
+        except Exception as exc:  # noqa: BLE001
+            snapshot_error = exc
+        else:
+            zero = Decimal("0")
+            return {base: (total.get(base, zero), free.get(base, zero)) for base in bases}, {}, None
+        account = await BinanceUSClient().account()
+        verified: dict[str, tuple[Decimal, Decimal]] = {}
+        invalid: dict[str, str] = {}
+        for base in bases:
+            try:
+                verified[base] = exchange_asset_balance(account, base)
+            except ValueError as exc:
+                invalid[base] = str(exc)
+        return verified, invalid, snapshot_error
+
     async def _run_risk_gates(self) -> dict:
         failures = []
         positions = [p for p in storage.all_positions() if p["mode"] == self.state.mode]
@@ -577,28 +1056,72 @@ class Autopilot:
         # "the exchange holds zero of this coin" (a zombie book position) rather
         # than "balance unknown" — the two require opposite handling below.
         balances_known = False
-        try:
-            snap = await portfolio_snapshot(mode=self.state.mode)
-            balance_source = snap.get("free_balances") or snap.get("all_balances") or {}
-            free_balances = {
-                a: Decimal(str(q)) for a, q in balance_source.items()
-            }
-            total_balances = {
-                a: Decimal(str(q)) for a, q in (snap.get("all_balances") or {}).items()
-            }
-            balances_known = True
-        except Exception as exc:  # noqa: BLE001
-            log.warning("risk-gate balance fetch failed: %s", exc)
+        if self.state.mode == "live":
+            # Each position is verified on its own record and its own base-asset
+            # balance, so one invalid record or unrelated unpriceable holding
+            # cannot suppress protective exits for other positions. Any
+            # verification failure still blocks new entries (halt + unhealthy
+            # iteration), exactly as a whole-account failure always has.
+            verified_positions = []
+            for position in positions:
+                try:
+                    live_position_values(position)
+                except ValueError as exc:
+                    log.error("risk exit skipped for %s: invalid position record (%s)",
+                              position.get("symbol"), exc)
+                    failures.append({
+                        "stage": "position", "symbol": position.get("symbol"),
+                        "type": "InvalidPosition",
+                    })
+                else:
+                    verified_positions.append(position)
+            bases = {str(p["symbol"]).removesuffix("USDT") for p in verified_positions}
             try:
-                from app.trading import watchdog
-
-                watchdog.trigger_emergency_halt(
-                    "risk exits could not verify exchange balances",
-                    level="new_entries_blocked",
+                verified, invalid, snapshot_error = (
+                    await self._live_exit_balances(bases) if bases else ({}, {}, None)
                 )
-            except Exception as halt_exc:  # noqa: BLE001
-                log.error("failed to engage halt after balance verification failure: %s", halt_exc)
-            return {"success": False, "positions_evaluated": 0, "errors": [{"stage": "balances", "type": type(exc).__name__}]}
+            except Exception as exc:  # noqa: BLE001
+                log.warning("risk-gate financial input verification failed: %s", exc)
+                self._halt_entries_for_unverified_exit_inputs()
+                return {
+                    "success": False, "positions_evaluated": 0,
+                    "errors": failures + [{"stage": "balances", "type": type(exc).__name__}],
+                }
+            if snapshot_error is not None:
+                log.warning(
+                    "whole-account snapshot failed (%s); evaluating exits per position",
+                    snapshot_error,
+                )
+                failures.append({"stage": "account_snapshot", "type": type(snapshot_error).__name__})
+            positions = []
+            for position in verified_positions:
+                base = str(position["symbol"]).removesuffix("USDT")
+                if base in invalid:
+                    log.error("risk exit skipped for %s: balance unverified (%s)",
+                              position["symbol"], invalid[base])
+                    failures.append({
+                        "stage": "balances", "symbol": position["symbol"],
+                        "type": "BalanceUnverified",
+                    })
+                    continue
+                total_balances[base], free_balances[base] = verified[base]
+                positions.append(position)
+            if failures:
+                self._halt_entries_for_unverified_exit_inputs()
+            balances_known = True
+        else:
+            try:
+                snap = await portfolio_snapshot(mode=self.state.mode)
+                balance_source = snap.get("free_balances") or snap.get("all_balances") or {}
+                free_balances = {a: Decimal(str(q)) for a, q in balance_source.items()}
+                total_balances = {
+                    a: Decimal(str(q)) for a, q in (snap.get("all_balances") or {}).items()
+                }
+                balances_known = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("risk-gate financial input verification failed: %s", exc)
+                self._halt_entries_for_unverified_exit_inputs()
+                return {"success": False, "positions_evaluated": 0, "errors": [{"stage": "balances", "type": type(exc).__name__}]}
         prices: dict[str, Decimal] = {}
         atr_by_symbol: dict[str, float] = {}
         for pos in positions:
@@ -613,8 +1136,26 @@ class Autopilot:
             if atr is not None:
                 atr_by_symbol[pos["symbol"]] = atr
         exits = risk.evaluate_exits(positions=positions, prices=prices, atr_pct=atr_by_symbol)
-        for ex in exits:
+        position_by_symbol = {position["symbol"]: position for position in positions}
+
+        async def _process_risk_exit(ex) -> None:
             try:
+                current_position = None
+                if self.state.mode == "live":
+                    expected_position = position_by_symbol.get(ex.symbol)
+                    current_position = storage.get_position(ex.symbol, mode=self.state.mode)
+                    if (
+                        not expected_position
+                        or not current_position
+                        or current_position.get("entry_ts") != expected_position.get("entry_ts")
+                        or Decimal(str(current_position.get("qty") or 0))
+                        != Decimal(str(expected_position.get("qty") or 0))
+                    ):
+                        log.info(
+                            "risk-exit skipped for %s: position changed before lock acquisition",
+                            ex.symbol,
+                        )
+                        return
                 price = prices.get(ex.symbol) or await self._price(ex.symbol)
                 base = ex.symbol.removesuffix("USDT")
                 # Protective stop (flag+canary gated): the resting stop LOCKS the
@@ -625,13 +1166,92 @@ class Autopilot:
                 if self._stop_allowed(ex.symbol) and balances_known:
                     _ets = entry_ts_by_symbol.get(ex.symbol, "")
                     fill = await self._detect_stop_fill(ex.symbol, _ets)
+                    if fill is None and position_is_quarantined(ex.symbol):
+                        failures.append({
+                            "stage": "protective_stop", "symbol": ex.symbol,
+                            "type": "Quarantined",
+                        })
+                        return
                     if fill is not None:
+                        if (
+                            fill.get("status") != "FILLED"
+                            or Decimal(str(fill.get("executed_qty") or 0))
+                            != Decimal(str(current_position.get("qty") or 0))
+                        ):
+                            quarantine_position(ex.symbol, "partial or ambiguous protective stop fill")
+                            failures.append({
+                                "stage": "protective_stop",
+                                "symbol": ex.symbol,
+                                "type": "PartialOrAmbiguousStopFill",
+                            })
+                            log.critical(
+                                "protective stop outcome for %s is partial or ambiguous; "
+                                "market SELL blocked",
+                                ex.symbol,
+                            )
+                            return
                         await self._record_exchange_stop_exit(ex.symbol, fill)
-                        continue
-                    await self._cancel_stop_before_exit(ex.symbol, _ets)
-                    free_balances[base] = total_balances.get(
-                        base, free_balances.get(base, Decimal("0"))
-                    )
+                        return
+                    cancel_state = await self._cancel_stop_before_exit(ex.symbol, _ets)
+                    if cancel_state not in {"canceled", "absent"}:
+                        quarantine_position(ex.symbol, f"protective stop cancellation: {cancel_state}")
+                        failures.append({
+                            "stage": "protective_stop",
+                            "symbol": ex.symbol,
+                            "type": f"StopCancel{cancel_state.title()}",
+                        })
+                        log.critical(
+                            "protective stop for %s not verified canceled (%s); "
+                            "market SELL blocked",
+                            ex.symbol, cancel_state,
+                        )
+                        return
+                    if self.state.mode == "live":
+                        fresh_verified, _invalid, _snapshot_error = await self._live_exit_balances({base})
+                        if base not in fresh_verified:
+                            quarantine_position(ex.symbol, "post-cancellation balance unavailable")
+                            failures.append({
+                                "stage": "protective_stop",
+                                "symbol": ex.symbol,
+                                "type": "PostCancelBalanceUnavailable",
+                            })
+                            return
+                        fresh_total, fresh_free_qty = fresh_verified[base]
+                    else:
+                        fresh = await portfolio_snapshot(mode=self.state.mode)
+                        fresh_balances = fresh.get("all_balances")
+                        if not isinstance(fresh_balances, dict):
+                            quarantine_position(ex.symbol, "post-cancellation balance unavailable")
+                            failures.append({
+                                "stage": "protective_stop",
+                                "symbol": ex.symbol,
+                                "type": "PostCancelBalanceUnavailable",
+                            })
+                            return
+                        fresh_total = Decimal(str(fresh_balances.get(base, 0)))
+                        fresh_free = fresh.get("free_balances")
+                        if not isinstance(fresh_free, dict):
+                            fresh_free = fresh_balances
+                        fresh_free_qty = Decimal(str(fresh_free.get(base, 0)))
+                    if fresh_total != total_balances.get(base, Decimal("0")):
+                        quarantine_position(ex.symbol, "post-cancellation balance changed")
+                        failures.append({
+                            "stage": "protective_stop",
+                            "symbol": ex.symbol,
+                            "type": "PostCancelBalanceChanged",
+                        })
+                        return
+                    open_orders = await BinanceUSClient().open_orders(ex.symbol)
+                    if not isinstance(open_orders, list) or open_orders:
+                        quarantine_position(ex.symbol, "post-cancellation open orders not clear")
+                        failures.append({
+                            "stage": "protective_stop",
+                            "symbol": ex.symbol,
+                            "type": "PostCancelOpenOrders",
+                        })
+                        return
+                    free_balances[base] = fresh_free_qty
+                    total_balances[base] = fresh_total
                 # When the balance fetch succeeded, a missing asset means the
                 # exchange holds zero of it — a zombie book position. Use 0 so
                 # the cleanup branch below closes it instead of submitting a
@@ -710,10 +1330,19 @@ class Autopilot:
                         },
                         filters={"meets_min": False},
                     )
-                    continue
+                    return
                 log.warning("RISK EXIT %s reason=%s qty=%s price=%s (book=%s free=%s)",
                             ex.symbol, ex.reason, qty, price, ex.qty, avail)
-                order = await self._submit(ex.symbol, OrderSide.SELL, qty, [f"risk:{ex.reason}"])
+                order = await self._submit(
+                    ex.symbol, OrderSide.SELL, qty, [f"risk:{ex.reason}"],
+                    _managed_position_lock_held=True,
+                )
+                if position_is_quarantined(ex.symbol):
+                    failures.append({
+                        "stage": "risk_exit", "symbol": ex.symbol,
+                        "type": "Quarantined",
+                    })
+                    return
                 storage.record_tick_audit(
                     mode=self.state.mode,
                     symbol=ex.symbol,
@@ -742,6 +1371,10 @@ class Autopilot:
                         risk.clear_tp1(ex.symbol)
                         risk.clear_tp2(ex.symbol)
                 else:
+                    quarantine_position(
+                        ex.symbol, "risk SELL outcome unresolved",
+                        order.client_order_id if order else None,
+                    )
                     failures.append({"stage": "risk_exit", "symbol": ex.symbol, "type": "UnfilledOrder"})
                     log.error(
                         "RISK EXIT %s did NOT fill (status=%s) — position remains "
@@ -749,8 +1382,36 @@ class Autopilot:
                         getattr(order, "status", None),
                     )
             except Exception as exc:  # noqa: BLE001
+                quarantine_position(ex.symbol, f"risk exit failed: {type(exc).__name__}")
                 log.exception("risk-exit failed for %s: %s", ex.symbol, exc)
                 failures.append({"stage": "risk_exit", "symbol": ex.symbol, "type": type(exc).__name__})
+
+        for ex in exits:
+            if self.state.mode != "live":
+                await _process_risk_exit(ex)
+                continue
+            try:
+                acquired, lock_name, lock_owner = self._acquire_managed_position_guard(
+                    ex.symbol, "risk-loop"
+                )
+            except Exception as exc:  # noqa: BLE001
+                failures.append({
+                    "stage": "managed_position_lock",
+                    "symbol": ex.symbol,
+                    "type": type(exc).__name__,
+                })
+                continue
+            if not acquired:
+                failures.append({
+                    "stage": "managed_position_lock",
+                    "symbol": ex.symbol,
+                    "type": "LockBusy",
+                })
+                continue
+            try:
+                await _process_risk_exit(ex)
+            finally:
+                self._release_managed_position_guard(lock_name, owner=lock_owner)
 
         # Ensure every allowlisted live position carries its exchange-native
         # backstop and ratchet it up. No-op unless the canary flag covers a
@@ -773,6 +1434,8 @@ class Autopilot:
             return True
         try:
             snap = await portfolio_snapshot(mode=self.state.mode)
+            if self.state.mode == "live":
+                validate_live_snapshot(snap)
         except Exception as exc:  # noqa: BLE001
             self.state.last_error = f"breaker portfolio fetch failed: {exc}; new BUYs halted"
             from app.trading.execution_context import record_error
@@ -867,6 +1530,8 @@ class Autopilot:
         if not isinstance(halt, dict) or not halt.get("active"):
             raise RuntimeError("drawdown breaker is not persistently halted")
         snap = await portfolio_snapshot(mode=self.state.mode)
+        if self.state.mode == "live":
+            validate_live_snapshot(snap)
         current_equity = Decimal(str(snap["total_usdt"]))
         previous_drawdown = halt.get("drawdown_pct")
         halt.update({
@@ -897,7 +1562,26 @@ class Autopilot:
     async def _execute_signal(self, symbol: str, sig, *, allow_buys: bool) -> tuple[bool, str]:
         """Execute one aggregated signal through Validate -> Risk -> Execute -> Log."""
         s = get_settings()
+        if (
+            sig.action == SignalAction.BUY
+            and getattr(sig, "entry_status", EntryStatus.NOT_VALIDATED)
+            != EntryStatus.BUY_CONFIRMED
+        ):
+            reason = "BUY entry confirmation missing"
+            trade_audit_logger.log_event(
+                mode=self.state.mode,
+                symbol=symbol,
+                signal=sig.action.value,
+                confidence=float(sig.confidence),
+                risk_passed=False,
+                execution_attempted=False,
+                final_outcome=f"rejected: {reason}",
+                detail={"entry_status": str(getattr(sig, "entry_status", EntryStatus.NOT_VALIDATED))},
+            )
+            return False, reason
         snap = await portfolio_snapshot(mode=self.state.mode)
+        if self.state.mode == "live":
+            validate_live_snapshot(snap)
         balance_source = snap.get("free_balances") or snap.get("all_balances") or {}
         balances: dict[str, Decimal] = {
             asset: Decimal(str(qty)) for asset, qty in balance_source.items()
@@ -907,6 +1591,9 @@ class Autopilot:
         open_positions = [
             p for p in storage.all_positions() if p["mode"] == self.state.mode
         ]
+        if self.state.mode == "live":
+            for position in open_positions:
+                live_position_values(position)
         position_exists = any(p["symbol"] == symbol for p in open_positions)
 
         if sig.action == SignalAction.HOLD:
@@ -1104,6 +1791,7 @@ class Autopilot:
             OrderSide.BUY,
             plan["rounded_qty"],
             list(getattr(sig, "contributing_agents", []) or []),
+            entry_status=getattr(sig, "entry_status", EntryStatus.NOT_VALIDATED),
         )
         ok = self._order_filled(order)
         reached_exchange, response_label, outcome = self._order_outcome_labels(order)
@@ -1149,6 +1837,11 @@ class Autopilot:
                 entry.setdefault("action", getattr(sig.action, "value", str(sig.action)))
                 entry.setdefault("confidence", float(sig.confidence))
                 entry.setdefault(
+                    "entry_status",
+                    getattr(getattr(sig, "entry_status", EntryStatus.NOT_VALIDATED), "value",
+                            getattr(sig, "entry_status", EntryStatus.NOT_VALIDATED)),
+                )
+                entry.setdefault(
                     "agents", list(getattr(sig, "contributing_agents", []) or [])
                 )
                 entry.setdefault("quality_score", getattr(sig, "quality_score", None))
@@ -1186,7 +1879,9 @@ class Autopilot:
                 symbol=sym,
                 signal=signal_val,
                 confidence=float(confidence) if confidence is not None else None,
-                risk_passed=(reason not in {"risk_cap", "breaker_tripped"}),
+                risk_passed=(reason not in {
+                    "risk_cap", "breaker_tripped", "entry_confirmation",
+                }),
                 position_exists=bool(sym in held_symbols),
                 available_balance=avail,
                 min_notional_passed=min_notional_passed,
@@ -1209,6 +1904,8 @@ class Autopilot:
         s = get_settings()
         try:
             snap = await portfolio_snapshot(mode=self.state.mode)
+            if self.state.mode == "live":
+                validate_live_snapshot(snap)
         except Exception as exc:  # noqa: BLE001
             self.state.last_error = f"portfolio fetch failed: {exc}"
             from app.trading.execution_context import record_error
@@ -1242,7 +1939,7 @@ class Autopilot:
         ]
         open_count, held_symbols = await self._count_non_dust_positions(
             open_positions=open_positions,
-            balances=balances,
+            balances=balance_map(snap["all_balances"], "total balances") if self.state.mode == "live" else balances,
         )
         now = datetime.now(timezone.utc)
         cooldown = timedelta(minutes=s.buy_cooldown_minutes)
@@ -1349,6 +2046,19 @@ class Autopilot:
             )
             if sig.action == SignalAction.HOLD:
                 _bump("action_hold", symbol, f"conf={sig.confidence:.2f}")
+                continue
+            if (
+                sig.action == SignalAction.BUY
+                and getattr(sig, "entry_status", EntryStatus.NOT_VALIDATED)
+                != EntryStatus.BUY_CONFIRMED
+            ):
+                status = getattr(sig, "entry_status", EntryStatus.NOT_VALIDATED)
+                status_value = getattr(status, "value", str(status))
+                detail = f"entry_status={status_value}; BUY_CONFIRMED required"
+                _set_filter(symbol, "entry_confirmation", False, detail, sig)
+                _finish(
+                    symbol, "entry_confirmation", detail, submitted=False, sig=sig
+                )
                 continue
             # A SELL of a coin we actually hold is an EXIT, not an entry. Exits
             # must never be blocked by the entry-oriented gates below: the
@@ -2000,17 +2710,30 @@ class Autopilot:
         )
         if group is None:
             return True, "not_in_correlated_group"
-        if total_eq <= 0:
-            return False, "correlation_no_equity_data"
+        try:
+            if self.state.mode == "live":
+                total_eq = financial_decimal(total_eq, "correlation equity", positive=True)
+                proposed_notional = financial_decimal(proposed_notional, "proposed notional", positive=True)
+            elif total_eq <= 0:
+                return False, "correlation_no_equity_data"
+        except ValueError as exc:
+            return False, f"correlation_unavailable:{exc}"
 
         basket_notional = proposed_notional
         for pos in open_positions:
             if pos.get("symbol") not in group or pos.get("symbol") == symbol:
                 continue
             try:
-                qty = Decimal(str(pos.get("qty") or "0"))
+                qty = (
+                    live_position_values(pos)[0] if self.state.mode == "live"
+                    else Decimal(str(pos.get("qty") or "0"))
+                )
                 price = await self._price(pos["symbol"])
+                if self.state.mode == "live":
+                    price = financial_decimal(price, "correlation price", positive=True)
                 basket_notional += qty * price
+                if self.state.mode == "live":
+                    financial_decimal(basket_notional, "correlation exposure", positive=True)
             except Exception as exc:  # noqa: BLE001
                 log.warning("[CORRELATION] price lookup failed for %s: %s", pos.get("symbol"), exc)
                 return False, f"correlation_unavailable:{exc}"
@@ -2154,6 +2877,8 @@ class Autopilot:
                 return
 
             snap = await portfolio_snapshot(mode=self.state.mode)
+            if self.state.mode == "live":
+                validate_live_snapshot(snap)
             balance_source = snap.get("free_balances") or snap.get("all_balances") or {}
             balances: dict[str, Decimal] = {
                 asset: Decimal(str(qty)) for asset, qty in balance_source.items()
@@ -2163,7 +2888,7 @@ class Autopilot:
             ]
             open_count, held_symbols = await self._count_non_dust_positions(
                 open_positions=open_positions,
-                balances=balances,
+                balances=balance_map(snap["all_balances"], "total balances") if self.state.mode == "live" else balances,
             )
             if symbol in held_symbols:
                 return
@@ -2271,11 +2996,20 @@ class Autopilot:
 
         for pos in open_positions:
             symbol = str(pos.get("symbol") or "")
+            if self.state.mode == "live":
+                book_qty, _entry = live_position_values(pos)
+                base = symbol.removesuffix("USDT")
+                if base not in balances:
+                    raise ValueError(f"missing balance for live position {symbol}")
+                qty = financial_decimal(balances[base], f"{symbol} balance")
+                if qty == 0:
+                    raise ValueError(f"zero balance for live position {symbol}")
+            else:
+                book_qty = Decimal(str(pos.get("qty") or "0"))
+                base = symbol.removesuffix("USDT")
+                qty = balances.get(base, book_qty)
             if not symbol:
                 continue
-            base = symbol.removesuffix("USDT")
-            book_qty = Decimal(str(pos.get("qty") or "0"))
-            qty = balances.get(base, book_qty)
             if qty <= 0:
                 continue
 
@@ -2283,6 +3017,8 @@ class Autopilot:
                 try:
                     price_cache[symbol] = await self._price(symbol)
                 except Exception as exc:  # noqa: BLE001
+                    if self.state.mode == "live":
+                        raise ValueError(f"position price unavailable for {symbol}") from exc
                     log.debug("non-dust price fetch failed for %s: %s", symbol, exc)
                     try:
                         entry = Decimal(str(pos.get("entry_price") or "0"))
@@ -2294,6 +3030,9 @@ class Autopilot:
                     price_cache[symbol] = entry
 
             price = price_cache[symbol]
+            if self.state.mode == "live":
+                price = financial_decimal(price, f"{symbol} price", positive=True)
+                financial_decimal(qty * price, f"{symbol} value", positive=True)
             rounded = filters.round_qty(symbol, qty)
             if rounded <= 0:
                 continue
@@ -2375,11 +3114,16 @@ class Autopilot:
         # Falls back to REST (paper uses the public ticker) on any miss.
         if get_settings().live_price_enabled:
             live = live_prices.get_fresh(symbol)
-            if live is not None and live > 0:
-                return live
+            if live is not None:
+                if self.state.mode == "live":
+                    return financial_decimal(live, f"{symbol} price", positive=True)
+                if live > 0:
+                    return live
         if self.state.mode == "paper":
             return await paper_exchange.ticker_price(symbol)
-        return await BinanceUSClient().ticker_price(symbol)
+        return financial_decimal(
+            await BinanceUSClient().ticker_price(symbol), f"{symbol} price", positive=True
+        )
 
     async def _funding_gate(self, symbol: str) -> tuple[bool, str]:
         """Veto new longs when perp funding is deeply negative (crowded short).
@@ -2593,6 +3337,13 @@ class Autopilot:
         return True, detail
 
     async def _place_buy(self, symbol: str, sig, per_trade_usdt: Decimal) -> bool:
+        entry_status = getattr(sig, "entry_status", EntryStatus.NOT_VALIDATED)
+        if entry_status != EntryStatus.BUY_CONFIRMED:
+            log.warning(
+                "BUY blocked before sizing for %s: entry_status=%s",
+                symbol, getattr(entry_status, "value", str(entry_status)),
+            )
+            return False
         plan = await self._buy_order_plan(symbol, per_trade_usdt)
         price = plan["price"]
         qty = plan["rounded_qty"]
@@ -2605,6 +3356,7 @@ class Autopilot:
             entry_confidence=float(getattr(sig, "confidence", 0.0) or 0.0),
             entry_strategy=(str(getattr(sig, "entry_strategy", "") or "") or None),
             entry_btc_regime=getattr(sig, "entry_btc_regime", None),
+            entry_status=entry_status,
         )
         filled = self._order_filled(order)
         if getattr(sig, "decision_id", None) is not None:
@@ -2621,7 +3373,12 @@ class Autopilot:
 
     async def _buy_order_plan(self, symbol: str, per_trade_usdt: Decimal) -> dict[str, Decimal | bool | None]:
         price = await self._price(symbol)
+        if self.state.mode == "live":
+            price = financial_decimal(price, f"{symbol} price", positive=True)
+            per_trade_usdt = financial_decimal(per_trade_usdt, "BUY notional", positive=True)
         raw_qty = (per_trade_usdt / price) if price > 0 else Decimal("0")
+        if self.state.mode == "live":
+            financial_decimal(raw_qty, "BUY quantity", positive=True)
         rounded_qty = filters.round_qty(symbol, raw_qty)
         min_check = filters.diagnostics(symbol, rounded_qty, price)
         return {
@@ -2762,11 +3519,27 @@ class Autopilot:
         if not self._stop_allowed(symbol):
             return True
         try:
-            mgr = self._protective_stop_manager()
-            software_stop = await self._software_stop_price(symbol, entry_price)
-            order = await mgr.place(mgr.plan(symbol, qty, software_stop, entry_ts))
-            if order is None:
-                raise RuntimeError("place_stop_loss returned None")
+            held = (position_guards.get() or {}).get(symbol.upper())
+            acquired = False
+            lock_name = lock_owner = ""
+            if held is None:
+                acquired, lock_name, lock_owner = self._acquire_managed_position_guard(
+                    symbol, "protective-stop-place"
+                )
+                if not acquired:
+                    raise RuntimeError("managed position is busy with another risk operation")
+            elif held.quarantined:
+                raise RuntimeError("managed position is quarantined")
+            try:
+                mgr = self._protective_stop_manager()
+                software_stop = await self._software_stop_price(symbol, entry_price)
+                order = await mgr.place(mgr.plan(symbol, qty, software_stop, entry_ts))
+                if order is None:
+                    quarantine_position(symbol, "protective stop placement outcome unresolved")
+                    raise RuntimeError("place_stop_loss returned None")
+            finally:
+                if acquired:
+                    self._release_managed_position_guard(lock_name, owner=lock_owner)
             return True
         except Exception as exc:  # noqa: BLE001
             log.critical(
@@ -2798,21 +3571,13 @@ class Autopilot:
         """The exchange stop already sold the position — record the exit at its
         ACTUAL fill price/fee and close the book row (never a second SELL)."""
         try:
-            fill_price = fill.get("fill_price")
-            try:
-                priced = Decimal(str(fill_price)) if fill_price is not None else Decimal("0")
-            except (ArithmeticError, ValueError, TypeError):
-                priced = Decimal("0")
-            if priced <= 0:
-                log.error(
-                    "exchange_stop fill for %s had non-positive price %r — NOT recording exit",
-                    symbol, fill_price,
-                )
-                return
+            priced = financial_decimal(fill.get("fill_price"), "stop fill price", positive=True)
             pos = storage.get_position(symbol, mode=self.state.mode)
-            entry_price = Decimal(str((pos or {}).get("entry_price") or 0))
+            _qty, entry_price = live_position_values(pos)
             mfe_pct, mae_pct = risk.mfe_mae_pct(symbol, entry_price)
             fee = fill.get("fee")
+            if fee is not None:
+                fee = financial_decimal(fee, "stop fill fee")
             actual_fee = float(fee) if fee is not None and fill.get("fee_asset") == "USDT" else None
             storage.close_position(
                 symbol=symbol, mode=self.state.mode, exit_price=priced,
@@ -2823,6 +3588,7 @@ class Autopilot:
             log.warning("EXCHANGE STOP filled %s at %s — recorded exit (no double-sell)",
                         symbol, priced)
         except Exception as exc:  # noqa: BLE001
+            quarantine_position(symbol, f"protective stop fill accounting failed: {type(exc).__name__}")
             log.error("failed to record exchange_stop exit for %s: %s", symbol, exc)
 
     async def _replace_stop_remaining(self, symbol: str, entry_ts: str) -> None:
@@ -2830,13 +3596,14 @@ class Autopilot:
         if not self._stop_allowed(symbol):
             return
         pos = storage.get_position(symbol, mode=self.state.mode)
-        if not pos or Decimal(str(pos.get("qty") or 0)) <= 0:
+        if not pos:
             return
+        qty, entry_price = live_position_values(pos)
         software_stop = await self._effective_software_stop_price(
-            symbol, Decimal(str(pos["entry_price"]))
+            symbol, entry_price
         )
         await self._protective_stop_manager().replace(
-            symbol, Decimal(str(pos["qty"])), software_stop, entry_ts
+            symbol, qty, software_stop, entry_ts
         )
 
     async def reconcile_protective_stops(self) -> dict:
@@ -2846,36 +3613,82 @@ class Autopilot:
         s = get_settings()
         if not (bool(getattr(s, "exchange_native_stops_enabled", False)) and self.state.mode == "live"):
             return {"skipped": "disabled"}
+        positions = {
+            position["symbol"]: position for position in storage.all_positions()
+            if position.get("mode") == "live" and self._stop_allowed(position["symbol"])
+        }
+        existing = await self._protective_stop_manager().list_bot_stops()
+        symbols = set(positions)
+        for order in existing:
+            symbol = order.get("symbol")
+            if not isinstance(symbol, str) or not symbol:
+                raise ValueError("protective stop has no valid symbol")
+            symbols.add(symbol)
+        summary = {"placed": [], "failed": [], "kept": [], "canceled_orphans": []}
+        for symbol in sorted(symbols):
+            try:
+                acquired, lock_name, lock_owner = self._acquire_managed_position_guard(
+                    symbol, "protective-stop-reconcile"
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.error("protective-stop lock failed for %s: %s", symbol, exc)
+                summary["failed"].append(symbol)
+                continue
+            if not acquired:
+                summary["failed"].append(symbol)
+                continue
+            try:
+                current = [
+                    position for position in storage.all_positions()
+                    if position.get("mode") == "live"
+                    and position.get("symbol") == symbol
+                    and self._stop_allowed(symbol)
+                ]
+                if len(current) > 1:
+                    raise RuntimeError("multiple live positions for one symbol")
+                result = await self._reconcile_protective_stops_locked(
+                    current, symbol=symbol
+                )
+                for key in summary:
+                    summary[key].extend(result[key])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                quarantine_position(symbol, f"protective-stop reconciliation failed: {type(exc).__name__}")
+                log.exception("protective-stop reconciliation failed for %s", symbol)
+                summary["failed"].append(symbol)
+            finally:
+                self._release_managed_position_guard(lock_name, owner=lock_owner)
+        return summary
+
+    async def _reconcile_protective_stops_locked(self, positions: list[dict], *, symbol: str) -> dict:
         from app.trading.protective_stops import ProtectiveStopManager
 
         client = BinanceUSClient()
         mgr = ProtectiveStopManager(client)
-        existing = {o.get("clientOrderId"): o for o in await mgr.list_bot_stops()}
+        existing = {o.get("clientOrderId"): o for o in await mgr.list_bot_stops(symbol)}
         account = await client.account()
-        free_balances = {
-            str(b.get("asset", "")).upper(): Decimal(str(b.get("free", "0")))
-            for b in account.get("balances", [])
-        }
+        _totals, free_balances = exchange_balance_maps(account)
         desired = {}
         plans = []  # (symbol, qty, effective_software_stop, entry_ts)
-        for p in storage.all_positions():
-            if p.get("mode") != "live" or not self._stop_allowed(p["symbol"]):
-                continue
+        for p in positions:
             sym = p["symbol"]
             entry_ts = str(p.get("entry_ts"))
-            position_qty = Decimal(str(p["qty"]))
-            eff = await self._effective_software_stop_price(sym, Decimal(str(p["entry_price"])))
+            position_qty, entry_price = live_position_values(p)
+            eff = await self._effective_software_stop_price(sym, entry_price)
             candidate = mgr.plan(sym, position_qty, eff, entry_ts)
             existing_stop = existing.get(candidate.coid)
             if existing_stop:
-                qty = max(
-                    Decimal("0"),
-                    Decimal(str(existing_stop.get("origQty", "0")))
-                    - Decimal(str(existing_stop.get("executedQty", "0"))),
-                )
+                original = financial_decimal(existing_stop.get("origQty"), "stop quantity", positive=True)
+                executed = financial_decimal(existing_stop.get("executedQty"), "stop executed quantity")
+                if executed > original:
+                    raise ValueError(f"contradictory stop quantities for {sym}")
+                qty = original - executed
             else:
                 base_asset = sym.upper().removesuffix("USDT")
-                free_qty = free_balances.get(base_asset, Decimal("0"))
+                if base_asset not in free_balances:
+                    raise ValueError(f"missing free balance for {sym}")
+                free_qty = free_balances[base_asset]
                 qty = filters.round_qty(sym, min(position_qty, free_qty))
                 if qty < position_qty:
                     log.warning(
@@ -2895,7 +3708,7 @@ class Autopilot:
                 continue
             desired[sym] = mgr.plan(sym, qty, eff, entry_ts)
             plans.append((sym, qty, eff, entry_ts))
-        summary = await mgr.reconcile(desired)
+        summary = await mgr.reconcile(desired, symbol=symbol)
         if summary.get("failed"):
             try:
                 from app.trading import watchdog
@@ -2906,8 +3719,9 @@ class Autopilot:
                 )
             except Exception:  # noqa: BLE001
                 log.exception("failed to engage halt after protective-stop reconciliation failure")
-        for sym, qty, eff, entry_ts in plans:
-            await mgr.ratchet(sym, qty, eff, entry_ts)
+        if not summary.get("failed"):
+            for sym, qty, eff, entry_ts in plans:
+                await mgr.ratchet(sym, qty, eff, entry_ts)
         return summary
 
     async def _submit(
@@ -2920,17 +3734,66 @@ class Autopilot:
         entry_confidence: Optional[float] = None,
         entry_strategy: Optional[str] = None,
         entry_btc_regime: Optional[int] = None,
+        entry_status: EntryStatus = EntryStatus.NOT_VALIDATED,
+        _managed_position_lock_held: bool = False,
     ) -> Optional[Order]:
         settings = get_settings()
+        if self.state.mode == "live":
+            try:
+                qty = financial_decimal(qty, "order quantity", positive=True)
+            except ValueError as exc:
+                self.state.last_error = f"{side.value} blocked: invalid order quantity"
+                log.error("live %s rejected for %s: %s", side.value, symbol, exc)
+                return None
+        if side is OrderSide.BUY and entry_status != EntryStatus.BUY_CONFIRMED:
+            reason = "BUY entry confirmation missing"
+            log.error("BUY rejected for %s: entry_status=%s", symbol, entry_status)
+            trade_audit_logger.log_event(
+                mode=self.state.mode,
+                symbol=symbol,
+                signal="BUY",
+                risk_passed=False,
+                execution_attempted=False,
+                final_outcome=f"rejected: {reason}",
+                detail={"entry_status": getattr(entry_status, "value", str(entry_status))},
+            )
+            return None
         if hasattr(settings, "ledger_mode") and settings.ledger_mode != self.state.mode:
             self.state.last_error = "mode mismatch; order submission rejected"
             return None
+        position_lock_name = None
+        position_lock_owner = None
+        acquired_position_lock = False
+        if (
+            self.state.mode == "live"
+            and (
+                side is OrderSide.BUY
+                or (side is OrderSide.SELL and not _managed_position_lock_held)
+            )
+        ):
+            try:
+                (
+                    acquired_position_lock,
+                    position_lock_name,
+                    position_lock_owner,
+                ) = self._acquire_managed_position_guard(symbol, f"market-{side.value.lower()}")
+            except Exception as exc:  # noqa: BLE001
+                self.state.last_error = f"{side.value} blocked: managed-position lock unavailable"
+                log.exception("live %s lock unavailable for %s", side.value, symbol)
+                return None
+            if not acquired_position_lock:
+                self.state.last_error = f"{side.value} blocked: managed position is being managed"
+                log.warning("live %s skipped for %s: managed-position lock is busy", side.value, symbol)
+                return None
+
         order_lock = f"order:{self.state.mode}:{symbol}:{side.value}"
         owner = f"{self._owner}-{uuid.uuid4().hex[:8]}"
-        if not storage.try_acquire_lock(order_lock, ttl_seconds=300.0, owner=owner):
-            log.warning("order skipped: another submission is active for %s %s", symbol, side.value)
-            return None
+        acquired_order_lock = False
         try:
+            if not storage.try_acquire_lock(order_lock, ttl_seconds=300.0, owner=owner):
+                log.warning("order skipped: another submission is active for %s %s", symbol, side.value)
+                return None
+            acquired_order_lock = True
             unresolved = [intent for intent in storage.pending_order_intents(self.state.mode)
                           if intent["symbol"] == symbol and intent["side"] == side.value]
             if unresolved:
@@ -2941,18 +3804,51 @@ class Autopilot:
                 if position is None:
                     log.warning("SELL skipped: tracked position no longer exists for %s", symbol)
                     return None
+                if self.state.mode == "live":
+                    try:
+                        live_position_values(position)
+                    except ValueError as exc:
+                        self.state.last_error = "SELL blocked: invalid live position"
+                        log.error("live SELL rejected for %s: %s", symbol, exc)
+                        return None
+                if self.state.mode == "live" and self._stop_allowed(symbol):
+                    stop_state, _stop = await self._protective_stop_manager().inspect(
+                        symbol, str(position.get("entry_ts") or "")
+                    )
+                    if stop_state not in {"absent", "canceled"}:
+                        self.state.last_error = (
+                            f"SELL blocked: protective-stop state is {stop_state}"
+                        )
+                        log.warning(
+                            "live SELL skipped for %s: protective-stop state is %s",
+                            symbol, stop_state,
+                        )
+                        return None
                 if not any(agent.startswith("risk:") for agent in agents):
                     qty = min(qty, Decimal(str(position["qty"])))
                 if qty <= 0:
                     return None
-            return await self._submit_locked(
+            order = await self._submit_locked(
                 symbol, side, qty, agents,
                 entry_confidence=entry_confidence,
                 entry_strategy=entry_strategy,
                 entry_btc_regime=entry_btc_regime,
+                entry_status=entry_status,
             )
+            if self.state.mode == "live" and side is OrderSide.SELL and (
+                order is None or order.status is not OrderStatus.FILLED
+                or order.filled_quantity != qty
+            ):
+                quarantine_position(
+                    symbol, "market SELL outcome unresolved or partial",
+                    order.client_order_id if order else None,
+                )
+            return order
         finally:
-            storage.release_lock(order_lock, owner=owner)
+            if acquired_order_lock:
+                storage.release_lock(order_lock, owner=owner)
+            if acquired_position_lock and position_lock_name and position_lock_owner:
+                self._release_managed_position_guard(position_lock_name, owner=position_lock_owner)
 
     async def _submit_locked(
         self,
@@ -2964,8 +3860,150 @@ class Autopilot:
         entry_confidence: Optional[float] = None,
         entry_strategy: Optional[str] = None,
         entry_btc_regime: Optional[int] = None,
+        entry_status: EntryStatus = EntryStatus.NOT_VALIDATED,
+    ) -> Optional[Order]:
+        if self.state.mode == "live":
+            try:
+                qty = financial_decimal(qty, "order quantity", positive=True)
+            except ValueError as exc:
+                self.state.last_error = f"{side.value} blocked: invalid order quantity"
+                log.error("live %s rejected for %s: %s", side.value, symbol, exc)
+                return None
+        if self.state.mode == "live" and symbol.upper() not in (position_guards.get() or {}):
+            try:
+                acquired_position, name, position_owner = self._acquire_managed_position_guard(
+                    symbol, f"{side.value.lower()}-authorization"
+                )
+            except Exception:
+                log.exception("live %s position lock unavailable for %s", side.value, symbol)
+                return None
+            if not acquired_position:
+                log.warning(
+                    "live %s blocked for %s: position lock is busy or quarantined",
+                    side.value, symbol,
+                )
+                return None
+            try:
+                order = await self._submit_locked(
+                    symbol, side, qty, agents,
+                    entry_confidence=entry_confidence,
+                    entry_strategy=entry_strategy,
+                    entry_btc_regime=entry_btc_regime,
+                    entry_status=entry_status,
+                )
+                if side is OrderSide.SELL and (
+                    order is None or order.status is not OrderStatus.FILLED
+                    or order.filled_quantity != qty
+                ):
+                    quarantine_position(
+                        symbol, "market SELL outcome unresolved or partial",
+                        order.client_order_id if order else None,
+                    )
+                return order
+            finally:
+                self._release_managed_position_guard(name, owner=position_owner)
+
+        if self.state.mode != "live" or side is not OrderSide.BUY:
+            return await self._submit_locked_impl(
+                symbol, side, qty, agents,
+                entry_confidence=entry_confidence,
+                entry_strategy=entry_strategy,
+                entry_btc_regime=entry_btc_regime,
+                entry_status=entry_status,
+            )
+
+        owner = f"{os.getpid()}-live-buy-{uuid.uuid4().hex}"
+        try:
+            acquired = storage.try_acquire_lock(
+                LIVE_BUY_RECONCILIATION_LOCK,
+                ttl_seconds=max(
+                    300,
+                    int(getattr(get_settings(), "autopilot_tick_timeout_seconds", 50)) + 30,
+                ),
+                owner=owner,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.state.last_error = "live BUY blocked: reconciliation authorization lock unavailable"
+            log.exception("live BUY authorization lock unavailable for %s", symbol)
+            trade_audit_logger.log_event(
+                mode="live", symbol=symbol, signal="BUY", risk_passed=False,
+                execution_attempted=False,
+                final_outcome="reconciliation_authorization_lock_unavailable",
+                detail={"exception": type(exc).__name__},
+            )
+            return None
+        if not acquired:
+            self.state.last_error = "live BUY blocked: reconciliation is active"
+            trade_audit_logger.log_event(
+                mode="live", symbol=symbol, signal="BUY", risk_passed=False,
+                execution_attempted=False,
+                final_outcome="reconciliation_authorization_busy",
+                detail={"lock": LIVE_BUY_RECONCILIATION_LOCK},
+            )
+            return None
+        try:
+            return await self._submit_locked_impl(
+                symbol, side, qty, agents,
+                entry_confidence=entry_confidence,
+                entry_strategy=entry_strategy,
+                entry_btc_regime=entry_btc_regime,
+                entry_status=entry_status,
+            )
+        finally:
+            guard = (position_guards.get() or {}).get(symbol.upper())
+            retain_lock = False
+            if (
+                guard is not None and not guard.quarantined
+                and isinstance(sys.exception(), asyncio.CancelledError)
+            ):
+                guard.quarantine("live BUY authorization cancelled")
+            if guard is not None and guard.quarantined:
+                try:
+                    retain_lock = any(
+                        intent.get("symbol") == symbol and intent.get("side") == "BUY"
+                        for intent in storage.pending_order_intents("live")
+                    )
+                except Exception:
+                    retain_lock = True
+                    log.exception("cannot verify unresolved BUY intent for %s", symbol)
+            if retain_lock:
+                log.critical(
+                    "retaining live BUY/reconciliation lock: %s has a quarantined unresolved BUY",
+                    symbol,
+                )
+            else:
+                storage.release_lock(LIVE_BUY_RECONCILIATION_LOCK, owner=owner)
+
+    async def _submit_locked_impl(
+        self,
+        symbol: str,
+        side: OrderSide,
+        qty: Decimal,
+        agents: list[str],
+        *,
+        entry_confidence: Optional[float] = None,
+        entry_strategy: Optional[str] = None,
+        entry_btc_regime: Optional[int] = None,
+        entry_status: EntryStatus = EntryStatus.NOT_VALIDATED,
     ) -> Optional[Order]:
         from app.trading.execution_context import current_execution, record_error
+
+        if side is OrderSide.BUY and entry_status != EntryStatus.BUY_CONFIRMED:
+            reason = "BUY entry confirmation missing"
+            log.critical(
+                "BUY blocked at submission boundary for %s: entry_status=%s",
+                symbol, getattr(entry_status, "value", str(entry_status)),
+            )
+            trade_audit_logger.log_event(
+                mode=self.state.mode,
+                symbol=symbol,
+                signal="BUY",
+                risk_passed=False,
+                execution_attempted=False,
+                final_outcome=f"rejected: {reason}",
+                detail={"entry_status": getattr(entry_status, "value", str(entry_status))},
+            )
+            return None
 
         execution = current_execution.get()
         if self.state.mode == "paper":
@@ -3023,6 +4061,18 @@ class Autopilot:
                 from app.trading import watchdog
                 watchdog.trigger_emergency_halt("order submission cancelled; verify client order ID", level="order_outcome_unknown")
                 raise
+            except InvalidOrderResponse as exc:
+                response["status"] = "UNKNOWN"
+                storage.update_order_intent(coid, "UNKNOWN", response)
+                storage.kv_set("order_outcome_unknown", intent)
+                self.state.last_error = f"ORDER OUTCOME UNKNOWN for {symbol} {side.value} coid={coid}"
+                from app.trading import watchdog
+                watchdog.trigger_emergency_halt(
+                    "invalid order response; verify client order ID",
+                    level="order_outcome_unknown",
+                )
+                record_error("exchange_submission", exc)
+                return None
             except Exception as exc:  # noqa: BLE001
                 order = await self._resolve_order_after_exception(
                     symbol=symbol,
@@ -3076,7 +4126,7 @@ class Autopilot:
                     )
                     if position_qty <= 0:
                         raise ValueError("net buy position quantity rounds to zero")
-                price = order.avg_fill_price or order.price or await self._price(symbol)
+                price = financial_decimal(order.avg_fill_price, "actual fill price", positive=True)
                 order_fee_usdt = (
                     float(order.commission)
                     if order.commission is not None and order.commission_asset == "USDT"
@@ -3101,6 +4151,10 @@ class Autopilot:
                         str((pos_row or {}).get("entry_ts") or ""),
                     )
             except Exception as exc:  # noqa: BLE001
+                if side is OrderSide.SELL:
+                    quarantine_position(
+                        symbol, f"SELL fill accounting failed: {type(exc).__name__}", coid
+                    )
                 record_error("fill_accounting", exc)
                 log.critical(
                     "LIVE order filled but local persistence failed for %s %s coid=%s: %s; "
@@ -3141,7 +4195,28 @@ class Autopilot:
                 return False, "live_buy_kill_switch", detail
             if not self.state.running or self.state.mode != "live":
                 return False, "autopilot_not_running_live", detail
-            if self.state.starting_balance_usdt is None or self.state.starting_balance_usdt <= 0:
+            try:
+                reconciliation_states = storage.reconciliation_states()
+            except Exception as exc:  # noqa: BLE001
+                detail["reconciliation_state_error"] = type(exc).__name__
+                return False, "reconciliation_state_unavailable", detail
+            if not isinstance(reconciliation_states, list):
+                detail["reconciliation_state_error"] = "invalid_state_collection"
+                return False, "reconciliation_state_unavailable", detail
+            if reconciliation_states:
+                detail["reconciliation_states"] = [
+                    {
+                        "mode": state.get("mode") if isinstance(state, dict) else None,
+                        "symbol": state.get("symbol") if isinstance(state, dict) else None,
+                        "status": state.get("status") if isinstance(state, dict) else None,
+                        "reason": state.get("reason") if isinstance(state, dict) else None,
+                    }
+                    for state in reconciliation_states
+                ]
+                return False, "reconciliation_unresolved", detail
+            try:
+                financial_decimal(self.state.starting_balance_usdt, "starting equity", positive=True)
+            except ValueError:
                 return False, "baseline_unavailable", detail
             if not filters.loaded:
                 return False, "exchange_filters_unavailable", detail
@@ -3150,30 +4225,60 @@ class Autopilot:
                 detail[key] = value
                 if not isinstance(value, dict):
                     return False, f"safety_state_unknown:{key}", detail
-                if value.get("active"):
+                if not isinstance(value.get("active"), bool):
+                    return False, f"safety_state_corrupt:{key}", detail
+                if value["active"]:
                     return False, key, detail
             entry_status = storage.kv_get("entry_status")
             detail["entry_status"] = entry_status
             if not isinstance(entry_status, dict):
                 return False, "safety_state_unknown:entry_status", detail
-            if entry_status.get("entry_halted"):
+            if not isinstance(entry_status.get("entry_halted"), bool):
+                return False, "safety_state_corrupt:entry_status", detail
+            if entry_status["entry_halted"]:
                 return False, "entry_status_halted", detail
-            if qty <= 0 or not filters.is_listed(symbol):
+            risk_status = storage.kv_get("risk_loop_status")
+            risk_heartbeat = storage.kv_get("risk_loop_last_run")
+            detail["risk_loop_status"] = risk_status
+            detail["risk_loop_last_run"] = risk_heartbeat
+            if not isinstance(risk_status, dict) or risk_status.get("success") is not True:
+                return False, "risk_loop_unhealthy", detail
+            try:
+                risk_heartbeat_at = float(risk_heartbeat)
+            except (TypeError, ValueError):
+                return False, "risk_loop_heartbeat_unavailable", detail
+            now = time.time()
+            max_risk_age = max(
+                60,
+                int(getattr(settings, "risk_manager_loop_seconds", 15)) * 6,
+            )
+            if (
+                not math.isfinite(risk_heartbeat_at)
+                or risk_heartbeat_at - now > 60
+                or now - risk_heartbeat_at > max_risk_age
+            ):
+                return False, "risk_loop_heartbeat_stale", detail
+            qty = financial_decimal(qty, "BUY quantity", positive=True)
+            if not filters.is_listed(symbol):
                 return False, "exchange_filter_reject", detail
-            price = await self._price(symbol)
+            price = financial_decimal(await self._price(symbol), "BUY price", positive=True)
             detail["price"] = str(price)
-            if price <= 0 or not filters.meets_min(symbol, qty, price):
+            if not filters.meets_min(symbol, qty, price):
                 return False, "exchange_filter_reject", detail
             snapshot = await portfolio_snapshot(mode="live")
-            usdt_free = Decimal(str(snapshot["usdt_cash"]))
+            equity, usdt_free, _free_balances = validate_live_snapshot(snapshot)
+            if not snapshot["can_trade"]:
+                return False, "exchange_account_not_tradeable", detail
+            order_notional = financial_decimal(qty * price, "BUY notional", positive=True)
             detail["usdt_free"] = str(usdt_free)
-            detail["order_notional"] = str(qty * price)
-            if usdt_free < qty * price:
+            detail["order_notional"] = str(order_notional)
+            if usdt_free < order_notional:
                 return False, "insufficient_usdt", detail
             open_positions = [position for position in storage.all_positions() if position["mode"] == "live"]
-            balances = snapshot.get("free_balances") or snapshot.get("all_balances") or {}
+            for position in open_positions:
+                live_position_values(position)
+            balances = balance_map(snapshot["all_balances"], "total balances")
             open_count, held = await self._count_non_dust_positions(open_positions=open_positions, balances=balances)
-            equity = Decimal(str(snapshot["total_usdt"]))
             aggressive, _reason = self._aggressive_mode_active()
             current = next((position for position in open_positions if position["symbol"] == symbol), None)
             decision = RiskManager().evaluate_entry(
@@ -3181,11 +4286,15 @@ class Autopilot:
                 long_exposure_pct=float((equity-usdt_free)/equity) if equity > 0 else 0,
                 entry_price=price, aggressive_mode=aggressive,
                 is_pyramid=symbol in held,
-                current_position_notional=Decimal(str((current or {}).get("qty", 0))) * price,
+                current_position_notional=(
+                    financial_decimal(live_position_values(current)[0] * price, "position notional", positive=True)
+                    if current else Decimal("0")
+                ),
             )
             if not decision.allow:
                 return False, decision.reason, detail
-            if qty * price > decision.notional_usdt:
+            budget = financial_decimal(decision.notional_usdt, "risk budget", positive=True)
+            if order_notional > budget:
                 return False, "order_exceeds_risk_budget", detail
             return True, "ok", detail
         except Exception as exc:  # noqa: BLE001
@@ -3207,7 +4316,22 @@ class Autopilot:
         watchdog emergency-halt path instead of risking duplicate fills.
         """
         client = BinanceUSClient()
-        outcome, raw = await client.get_order_by_client_id(symbol, coid)
+        # A BUY's unresolved outcome is protected by the unknown-intent protocol
+        # below (intent UNKNOWN + order_outcome_unknown halt), so a failed lookup
+        # must not quarantine the symbol's guard and stop an existing position's
+        # exits. The guard's lock row stays held (no concurrent operation); only
+        # the in-context attribution is withheld for this read. SELL outcomes
+        # keep guard-attributed, quarantining confirmation.
+        guards = position_guards.get() or {}
+        token = (
+            position_guards.set({k: v for k, v in guards.items() if k != symbol.upper()})
+            if side is OrderSide.BUY else None
+        )
+        try:
+            outcome, raw = await client.get_order_by_client_id(symbol, coid)
+        finally:
+            if token is not None:
+                position_guards.reset(token)
         if outcome == "found" and isinstance(raw, dict):
             recovered = client.order_from_raw(
                 symbol=symbol,

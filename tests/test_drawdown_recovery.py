@@ -8,7 +8,12 @@ from app.trading.autopilot import Autopilot
 
 def _snapshot(total: str):
     async def result(*_args, **_kwargs):
-        return {"total_usdt": Decimal(total), "usdt_cash": Decimal(total)}
+        return {
+            "total_usdt": Decimal(total), "usdt_cash": Decimal(total),
+            "all_balances": {"USDT": Decimal(total)},
+            "free_balances": {"USDT": Decimal(total)},
+            "holdings": [], "can_trade": True, "account_type": "SPOT",
+        }
     return result
 
 

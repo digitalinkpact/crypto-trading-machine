@@ -131,11 +131,7 @@ def default_db_path() -> Path:
     """Same location `app.storage.Storage` uses, without opening it for writing."""
     from app.config import get_settings
 
-    settings = get_settings()
-    directory = settings.data_cache_dir
-    if settings.paper_trading:
-        directory = directory / "simulation"
-    return Path(directory) / "trading.db"
+    return get_settings().trading_database_path
 
 
 def connect_readonly(path: Optional[Path] = None) -> sqlite3.Connection:

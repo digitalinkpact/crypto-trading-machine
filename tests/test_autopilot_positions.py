@@ -15,6 +15,28 @@ from app.trading import autopilot as autopilot_module
 from app.trading.autopilot import Autopilot
 
 
+def _live_snapshot(cash, total, btc_qty="0", btc_free=None):
+    cash, total, btc_qty = map(Decimal, (cash, total, btc_qty))
+    balances = {"USDT": cash}
+    free = {"USDT": cash}
+    holdings = []
+    if btc_qty:
+        balances["BTC"] = btc_qty
+        free["BTC"] = Decimal(btc_free) if btc_free is not None else btc_qty
+        holdings.append({
+            "asset": "BTC", "qty": btc_qty,
+            "price_usdt": (total - cash) / btc_qty, "value_usdt": total - cash,
+        })
+    elif total != cash:
+        balances["USD"] = total - cash
+        free["USD"] = total - cash
+    return {
+        "usdt_cash": cash, "total_usdt": total, "all_balances": balances,
+        "free_balances": free, "holdings": holdings,
+        "can_trade": True, "account_type": "SPOT",
+    }
+
+
 class _FakeRepo:
     def __init__(self, df: pd.DataFrame) -> None:
         self._df = df
@@ -237,7 +259,7 @@ async def test_run_risk_gates_executes_stop_loss_even_when_entry_gates_blocked(m
 
     submitted: list[tuple] = []
 
-    async def _fake_submit(self, symbol, side, qty, agents):
+    async def _fake_submit(self, symbol, side, qty, agents, **_kwargs):
         submitted.append((symbol, side, qty, agents))
         return Order(
             symbol=symbol, side=side, type=OrderType.MARKET, quantity=qty,
@@ -610,7 +632,10 @@ async def test_submit_routes_to_paper_exchange_only_in_paper_mode(monkeypatch):
     monkeypatch.setattr(autopilot_module.storage, "try_acquire_lock", lambda *a, **k: True)
     monkeypatch.setattr(autopilot_module.storage, "release_lock", lambda *a, **k: None)
 
-    order = await ap._submit("BTCUSDT", autopilot_module.OrderSide.BUY, Decimal("0.01"), ["test"])
+    order = await ap._submit(
+        "BTCUSDT", autopilot_module.OrderSide.BUY, Decimal("0.01"), ["test"],
+        entry_status=autopilot_module.EntryStatus.BUY_CONFIRMED,
+    )
 
     assert len(paper_calls) == 1
     assert paper_calls[0]["symbol"] == "BTCUSDT"
@@ -619,6 +644,7 @@ async def test_submit_routes_to_paper_exchange_only_in_paper_mode(monkeypatch):
 
 class _Sig:
     contributing_agents = ["test"]
+    entry_status = autopilot_module.EntryStatus.BUY_CONFIRMED
 
 
 async def test_place_buy_returns_false_when_order_not_filled(monkeypatch):
@@ -690,16 +716,9 @@ async def test_execute_sell_rejects_live_balance_without_local_position(monkeypa
         live_price_enabled = False
         live_price_enabled = False
 
-    class _Snap(dict):
-        pass
-
     async def _fake_snapshot(*, mode):
         assert mode == "live"
-        return _Snap({
-            "usdt_cash": Decimal("100"),
-            "total_usdt": Decimal("150"),
-            "all_balances": {"BTC": Decimal("0.25"), "USDT": Decimal("100")},
-        })
+        return _live_snapshot("100", "150", "0.25")
 
     placed: list[tuple[str, Decimal]] = []
 
@@ -742,12 +761,7 @@ async def test_execute_sell_clamps_to_free_and_tracked_balance(monkeypatch):
 
     async def _fake_snapshot(*, mode):
         assert mode == "live"
-        return {
-            "usdt_cash": Decimal("100"),
-            "total_usdt": Decimal("150"),
-            "all_balances": {"BTC": Decimal("0.25"), "USDT": Decimal("100")},
-            "free_balances": {"BTC": Decimal("0.20"), "USDT": Decimal("100")},
-        }
+        return _live_snapshot("100", "150", "0.25", "0.20")
 
     placed: list[tuple[str, Decimal]] = []
 
@@ -759,7 +773,7 @@ async def test_execute_sell_clamps_to_free_and_tracked_balance(monkeypatch):
     monkeypatch.setattr(autopilot_module, "portfolio_snapshot", _fake_snapshot)
     monkeypatch.setattr(
         autopilot_module.storage, "all_positions",
-        lambda: [{"symbol": "BTCUSDT", "mode": "live", "qty": 0.25}],
+        lambda: [{"symbol": "BTCUSDT", "mode": "live", "qty": 0.25, "entry_price": 100}],
     )
     monkeypatch.setattr(
         Autopilot,
@@ -800,11 +814,7 @@ async def test_execute_forces_take_profit_exit_before_buy_path(monkeypatch):
 
     async def _fake_snapshot(*, mode):
         assert mode == "live"
-        return {
-            "usdt_cash": Decimal("100"),
-            "total_usdt": Decimal("200"),
-            "all_balances": {"BTC": Decimal("1"), "USDT": Decimal("100")},
-        }
+        return _live_snapshot("100", "200", "1")
 
     placed: list[tuple[str, Decimal]] = []
     buys: list[tuple[str, Decimal]] = []
@@ -831,6 +841,7 @@ async def test_execute_forces_take_profit_exit_before_buy_path(monkeypatch):
 
     class _BuySig:
         action = autopilot_module.SignalAction.BUY
+        entry_status = autopilot_module.EntryStatus.BUY_CONFIRMED
         confidence = 0.82
         contributing_agents = ["test"]
         timeframe = autopilot_module.Timeframe.D1
@@ -857,11 +868,7 @@ async def test_execute_forces_exit_on_high_confidence_sell_signal(monkeypatch):
 
     async def _fake_snapshot(*, mode):
         assert mode == "live"
-        return {
-            "usdt_cash": Decimal("100"),
-            "total_usdt": Decimal("200"),
-            "all_balances": {"BTC": Decimal("1"), "USDT": Decimal("100")},
-        }
+        return _live_snapshot("100", "200", "1")
 
     placed: list[tuple[str, Decimal]] = []
 
@@ -922,12 +929,7 @@ async def test_execute_buy_pyramids_when_position_exists_and_confidence_is_high(
 
     async def _snapshot(*, mode):
         assert mode == "live"
-        return {
-            "usdt_cash": Decimal("100"),
-            "total_usdt": Decimal("1000"),
-            "all_balances": {"BTC": Decimal("1"), "USDT": Decimal("100")},
-            "free_balances": {"BTC": Decimal("1"), "USDT": Decimal("100")},
-        }
+        return _live_snapshot("100", "1000", "1")
 
     async def _buy_plan(_self, _symbol: str, per_trade_usdt: Decimal):
         return {
@@ -972,6 +974,7 @@ async def test_execute_buy_pyramids_when_position_exists_and_confidence_is_high(
 
     class _Sig:
         action = autopilot_module.SignalAction.BUY
+        entry_status = autopilot_module.EntryStatus.BUY_CONFIRMED
         confidence = 0.80
         agent = "profitstream_strategy"
         contributing_agents = ["profitstream_strategy"]
@@ -1039,12 +1042,7 @@ async def test_execute_buy_rejects_when_pyramid_limit_is_reached(monkeypatch):
 
     async def _snapshot(*, mode):
         assert mode == "live"
-        return {
-            "usdt_cash": Decimal("100"),
-            "total_usdt": Decimal("1000"),
-            "all_balances": {"BTC": Decimal("1"), "USDT": Decimal("100")},
-            "free_balances": {"BTC": Decimal("1"), "USDT": Decimal("100")},
-        }
+        return _live_snapshot("100", "1000", "1")
 
     monkeypatch.setattr(autopilot_module, "get_settings", lambda: _Settings())
     monkeypatch.setattr(autopilot_module, "portfolio_snapshot", _snapshot)
@@ -1070,6 +1068,7 @@ async def test_execute_buy_rejects_when_pyramid_limit_is_reached(monkeypatch):
 
     class _Sig:
         action = autopilot_module.SignalAction.BUY
+        entry_status = autopilot_module.EntryStatus.BUY_CONFIRMED
         confidence = 0.80
         contributing_agents = ["test"]
         timeframe = autopilot_module.Timeframe.D1
@@ -1105,12 +1104,7 @@ async def test_execute_buy_rejects_blocked_symbol(monkeypatch):
         blocked_symbols = ("BTCUSDT",)
 
     async def _snapshot(*, mode):
-        return {
-            "usdt_cash": Decimal("100"),
-            "total_usdt": Decimal("1000"),
-            "all_balances": {"USDT": Decimal("100")},
-            "free_balances": {"USDT": Decimal("100")},
-        }
+        return _live_snapshot("100", "1000")
 
     async def _place_buy(_self, symbol: str, _sig, per_trade_usdt: Decimal) -> bool:
         placed.append((symbol, per_trade_usdt))
@@ -1132,6 +1126,7 @@ async def test_execute_buy_rejects_blocked_symbol(monkeypatch):
 
     class _Sig:
         action = autopilot_module.SignalAction.BUY
+        entry_status = autopilot_module.EntryStatus.BUY_CONFIRMED
         confidence = 0.80
         contributing_agents = ["test"]
         timeframe = autopilot_module.Timeframe.D1
@@ -1157,11 +1152,7 @@ async def test_buy_trace_persists_market_gate_and_sizing(monkeypatch):
 
     async def _fake_snapshot(*, mode):
         assert mode == "live"
-        return {
-            "usdt_cash": Decimal("100"),
-            "total_usdt": Decimal("100"),
-            "all_balances": {"USDT": Decimal("100")},
-        }
+        return _live_snapshot("100", "100")
 
     async def _fake_count(*_a, **_k):
         return 0, set()
@@ -1222,6 +1213,7 @@ async def test_buy_trace_persists_market_gate_and_sizing(monkeypatch):
 
     class _BuySig:
         action = autopilot_module.SignalAction.BUY
+        entry_status = autopilot_module.EntryStatus.BUY_CONFIRMED
         confidence = 0.9
         contributing_agents = ["test"]
         timeframe = autopilot_module.Timeframe.D1
@@ -1257,11 +1249,7 @@ async def test_strong_bull_regime_mode_blocks_weak_bull(monkeypatch):
     captured = {}
 
     async def _fake_snapshot(*, mode):
-        return {
-            "usdt_cash": Decimal("100"),
-            "total_usdt": Decimal("100"),
-            "all_balances": {"USDT": Decimal("100")},
-        }
+        return _live_snapshot("100", "100")
 
     async def _fake_count(*_a, **_k):
         return 0, set()
@@ -1298,6 +1286,7 @@ async def test_strong_bull_regime_mode_blocks_weak_bull(monkeypatch):
 
     class _BuySig:
         action = autopilot_module.SignalAction.BUY
+        entry_status = autopilot_module.EntryStatus.BUY_CONFIRMED
         confidence = 0.9
         contributing_agents = ["test"]
         timeframe = autopilot_module.Timeframe.D1
@@ -1476,8 +1465,7 @@ async def _run_ob_retry(monkeypatch, *, market=(True, "ok"), regime=2, breaker=F
         market_regime_sideways_score_bonus = 15
 
     async def _snapshot(*, mode):
-        return {"usdt_cash": Decimal("100"), "total_usdt": Decimal("1000"),
-                "all_balances": {"USDT": Decimal("100")}}
+        return _live_snapshot("100", "1000")
 
     async def _place_buy(_self, symbol, _sig, _notional):
         placed.append(symbol)
@@ -1566,8 +1554,7 @@ async def _run_ob_retry(monkeypatch, *, market=(True, "ok"), regime=2, breaker=F
         market_regime_sideways_score_bonus = 15
 
     async def _snapshot(*, mode):
-        return {"usdt_cash": Decimal("100"), "total_usdt": Decimal("1000"),
-                "all_balances": {"USDT": Decimal("100")}}
+        return _live_snapshot("100", "1000")
 
     async def _place_buy(_self, symbol, _sig, _notional):
         placed.append(symbol)

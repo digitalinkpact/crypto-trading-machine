@@ -249,12 +249,21 @@ class Settings(BaseSettings):
     auth_lockout_minutes: int = Field(15, ge=1, le=1440)
     # Verify/reset token validity (minutes).
     auth_token_minutes: int = Field(60, ge=5, le=1440)
-    # IPs (comma-separated, exact match) that bypass the login wall.
-    # Useful for a private LAN, a jump host, or your own static IP.
-    # Empty = no bypass. Supports IPv4 only for simplicity.
+    # DEPRECATED and inert: this no longer bypasses the login wall. An IP-based
+    # bypass could be spoofed via X-Forwarded-For and let any website submit
+    # privileged forms from an allow-listed browser. Kept only so existing env
+    # files load; a non-empty value logs a startup warning.
     auth_ip_allowlist: str = ""
+    # Comma-separated reverse-proxy addresses/CIDRs whose X-Forwarded-For and
+    # X-Forwarded-Proto headers are trusted, and only when the immediate TCP
+    # peer is one of them. Empty (default) = forwarded headers are ignored and
+    # the connection peer is the client. Invalid or catch-all (/0) entries
+    # disable forwarded-header trust entirely. Used for audit IPs and the
+    # HTTPS redirect; never for authentication decisions.
+    auth_trusted_proxies: str = ""
     # Force HTTPS-only cookies + redirect HTTP→HTTPS. Enable when
     # behind a reverse proxy that terminates TLS (nginx/caddy/cloudflare).
+    # Does NOT make forwarded headers trusted; set AUTH_TRUSTED_PROXIES too.
     force_https: bool = False
 
     # SMTP — used for email verification + password resets.
@@ -342,6 +351,20 @@ class Settings(BaseSettings):
     @property
     def ledger_mode(self) -> str:
         return "live" if self.trading_mode == TradingMode.LIVE else "paper"
+
+    @property
+    def trading_database_path(self) -> Path:
+        """Authoritative SQLite ledger path for this process mode.
+
+        Relative DATA_CACHE_DIR values are resolved from the process working
+        directory. Live and paper ledgers remain isolated in separate databases.
+        """
+        directory = self.data_cache_dir
+        if not directory.is_absolute():
+            directory = Path.cwd() / directory
+        if self.paper_trading:
+            directory = directory / "simulation"
+        return (directory / "trading.db").resolve()
 
     # Risk caps — fraction-of-equity, single source of truth for sizing/exposure.
     max_position_pct: float = Field(0.05, ge=0.005, le=1.0)      # per-position sizing cap

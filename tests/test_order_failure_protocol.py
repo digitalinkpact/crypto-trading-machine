@@ -17,6 +17,7 @@ from app.exchange import Order, OrderSide, OrderStatus, OrderType
 from app.exchange.client import BinanceUSClient
 from app.trading.autopilot import Autopilot
 from app.config import Settings
+from app.signals import EntryStatus
 
 
 @pytest.fixture(autouse=True)
@@ -151,7 +152,10 @@ async def test_submit_live_order_exception_never_places_second_order(monkeypatch
 
     monkeypatch.setattr(Autopilot, "_price", _fake_price, raising=True)
 
-    order = await ap._submit("BTCUSDT", OrderSide.BUY, Decimal("1"), ["test"])
+    order = await ap._submit(
+        "BTCUSDT", OrderSide.BUY, Decimal("1"), ["test"],
+        entry_status=EntryStatus.BUY_CONFIRMED,
+    )
 
     assert len(place_order_calls) == 1  # only ever called once — no resubmission
     assert order is not None
@@ -191,7 +195,10 @@ async def test_submit_live_order_exception_inconclusive_returns_none_and_no_book
         raising=True,
     )
 
-    order = await ap._submit("BTCUSDT", OrderSide.BUY, Decimal("1"), ["test"])
+    order = await ap._submit(
+        "BTCUSDT", OrderSide.BUY, Decimal("1"), ["test"],
+        entry_status=EntryStatus.BUY_CONFIRMED,
+    )
 
     assert order is None
     assert record_calls == []  # never recorded — outcome unproven, no phantom position
@@ -230,7 +237,10 @@ async def test_submit_filled_order_persistence_failure_halts_new_entries(monkeyp
         raising=True,
     )
 
-    order = await ap._submit("BTCUSDT", OrderSide.BUY, Decimal("1"), ["test"])
+    order = await ap._submit(
+        "BTCUSDT", OrderSide.BUY, Decimal("1"), ["test"],
+        entry_status=EntryStatus.BUY_CONFIRMED,
+    )
 
     assert order is not None
     assert halt_calls and halt_calls[0][1] == "new_entries_blocked"
@@ -261,6 +271,51 @@ async def test_final_live_buy_gate_blocks_drawdown_halt(monkeypatch):
 
     assert allowed is False
     assert reason == "drawdown_halt"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "risk_status,risk_heartbeat,expected_reason",
+    [
+        ({"success": False}, 1_800_000_000, "risk_loop_unhealthy"),
+        ({"success": True}, None, "risk_loop_heartbeat_unavailable"),
+        ({"success": True}, 1, "risk_loop_heartbeat_stale"),
+    ],
+)
+async def test_final_live_buy_gate_blocks_unhealthy_or_stale_risk_loop(
+    monkeypatch, risk_status, risk_heartbeat, expected_reason,
+):
+    import time
+
+    ap = Autopilot()
+    ap.state.mode = "live"
+    ap.state.running = True
+    ap.state.starting_balance_usdt = Decimal("100")
+    values = {
+        "drawdown_halt": {"active": False},
+        "emergency_halt": {"active": False},
+        "tick_protection": {"active": False},
+        "entry_status": {"entry_halted": False},
+        "risk_loop_status": risk_status,
+        "risk_loop_last_run": risk_heartbeat or time.time(),
+    }
+
+    class _Settings:
+        live_buys_enabled = True
+        risk_manager_loop_seconds = 15
+
+    if expected_reason == "risk_loop_heartbeat_unavailable":
+        values["risk_loop_last_run"] = None
+    monkeypatch.setattr(autopilot_module, "get_settings", lambda: _Settings())
+    monkeypatch.setattr(autopilot_module.filters, "_loaded", True)
+    monkeypatch.setattr(autopilot_module.storage, "kv_get", lambda key: values.get(key))
+
+    allowed, reason, _detail = await ap._final_live_buy_safety_check(
+        symbol="BTCUSDT", qty=Decimal("1")
+    )
+
+    assert allowed is False
+    assert reason == expected_reason
 
 
 async def test_final_live_buy_gate_exception_rejects(monkeypatch):
@@ -326,7 +381,10 @@ async def test_cancelled_submission_retains_unknown_intent(monkeypatch):
     monkeypatch.setattr(autopilot_module, "BinanceUSClient", Client)
     monkeypatch.setattr(autopilot, "_final_live_buy_safety_check", AsyncMock(return_value=(True, "ok", {})))
     monkeypatch.setattr(watchdog_module, "trigger_emergency_halt", lambda *args, **kwargs: None)
-    task = asyncio.create_task(autopilot._submit("BTCUSDT", OrderSide.BUY, Decimal("1"), []))
+    task = asyncio.create_task(autopilot._submit(
+        "BTCUSDT", OrderSide.BUY, Decimal("1"), [],
+        entry_status=EntryStatus.BUY_CONFIRMED,
+    ))
     await started.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -334,7 +392,10 @@ async def test_cancelled_submission_retains_unknown_intent(monkeypatch):
     intents = autopilot_module.storage.pending_order_intents("live")
     assert len(intents) == 1 and intents[0]["status"] == "UNKNOWN"
     assert intents[0]["client_order_id"] == "cancelled-order"
-    assert await autopilot._submit("BTCUSDT", OrderSide.BUY, Decimal("1"), []) is None
+    assert await autopilot._submit(
+        "BTCUSDT", OrderSide.BUY, Decimal("1"), [],
+        entry_status=EntryStatus.BUY_CONFIRMED,
+    ) is None
 
 
 async def test_direct_submission_rejects_mode_mismatch(monkeypatch):
@@ -344,6 +405,43 @@ async def test_direct_submission_rejects_mode_mismatch(monkeypatch):
     autopilot.state.mode = "paper"
     client = Mock()
     monkeypatch.setattr(autopilot_module, "BinanceUSClient", client)
-    assert await autopilot._submit("BTCUSDT", OrderSide.BUY, Decimal("1"), []) is None
+    assert await autopilot._submit(
+        "BTCUSDT", OrderSide.BUY, Decimal("1"), [],
+        entry_status=EntryStatus.BUY_CONFIRMED,
+    ) is None
     client.assert_not_called()
     assert "mode mismatch" in autopilot.state.last_error
+
+
+async def test_submit_rejects_high_confidence_setup_without_entry_confirmation(monkeypatch):
+    autopilot = Autopilot()
+    autopilot.state.mode = "live"
+    exchange_calls = []
+    audits = []
+
+    monkeypatch.setattr(
+        autopilot_module, "BinanceUSClient",
+        lambda: exchange_calls.append("constructed"),
+    )
+    monkeypatch.setattr(
+        autopilot_module.storage, "try_acquire_lock",
+        lambda *args, **kwargs: exchange_calls.append("locked") or True,
+    )
+    monkeypatch.setattr(
+        autopilot_module.trade_audit_logger, "log_event",
+        lambda **kwargs: audits.append(kwargs),
+    )
+
+    order = await autopilot._submit(
+        "BTCUSDT",
+        OrderSide.BUY,
+        Decimal("1"),
+        ["test"],
+        entry_confidence=0.99,
+        entry_status=EntryStatus.BUY_SETUP,
+    )
+
+    assert order is None
+    assert exchange_calls == []
+    assert audits[-1]["final_outcome"] == "rejected: BUY entry confirmation missing"
+    assert audits[-1]["detail"]["entry_status"] == EntryStatus.BUY_SETUP.value

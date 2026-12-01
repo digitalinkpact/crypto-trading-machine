@@ -8,8 +8,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import math
 
 from app.config import get_settings
+from app.financial import financial_decimal
 from app.storage import storage
 
 
@@ -37,6 +39,25 @@ class RiskManager:
     ) -> EntryRiskDecision:
         s = get_settings()
 
+        if mode == "live":
+            try:
+                total_equity_usdt = financial_decimal(total_equity_usdt, "equity", positive=True)
+                entry_price = financial_decimal(entry_price, "entry price", positive=True)
+                if (
+                    isinstance(open_positions, bool) or not isinstance(open_positions, int)
+                    or open_positions < 0 or isinstance(long_exposure_pct, bool)
+                    or not math.isfinite(long_exposure_pct) or not 0 <= long_exposure_pct <= 1
+                ):
+                    raise ValueError("invalid exposure or position count")
+                if current_position_notional is not None:
+                    current_position_notional = financial_decimal(
+                        current_position_notional, "position notional", positive=is_pyramid
+                    )
+                elif is_pyramid:
+                    raise ValueError("pyramid position notional is missing")
+            except (ValueError, TypeError, OverflowError):
+                return EntryRiskDecision(False, "invalid_financial_inputs", Decimal("0"))
+
         max_open_positions = (
             getattr(s, "aggressive_max_open_positions", 10)
             if aggressive_mode else getattr(s, "rollback_max_open_positions", getattr(s, "max_open_positions", 3))
@@ -59,9 +80,6 @@ class RiskManager:
         if cooled:
             return EntryRiskDecision(False, why, Decimal("0"))
 
-        if entry_price <= 0 or total_equity_usdt <= 0:
-            return EntryRiskDecision(False, "invalid_price_or_equity", Decimal("0"))
-
         # Risk-per-trade sizing: risk 1% of portfolio at the configured stop loss.
         risk_usdt = total_equity_usdt * Decimal(str(s.risk_per_trade_pct))
         stop_pct = Decimal(str(s.stop_loss_pct))
@@ -76,7 +94,12 @@ class RiskManager:
             notional = min(pyramid_notional, kelly_cap_notional, position_cap_notional)
         else:
             notional = min(risk_based_notional, kelly_cap_notional, position_cap_notional)
-        if notional <= 0:
+        if mode == "live":
+            try:
+                notional = financial_decimal(notional, "risk budget", positive=True)
+            except ValueError:
+                return EntryRiskDecision(False, "non_positive_notional", Decimal("0"))
+        elif notional <= 0:
             return EntryRiskDecision(False, "non_positive_notional", Decimal("0"))
 
         return EntryRiskDecision(True, "ok", notional)

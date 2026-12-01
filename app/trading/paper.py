@@ -197,19 +197,10 @@ class PaperExchange:
         )
 
     async def liquidate_all(self) -> None:
-        """Sell every non-USDT paper holding back to USDT."""
-        balances = storage.paper_balances()
-        for asset, qty in list(balances.items()):
-            if asset == "USDT" or qty <= 0:
-                continue
-            symbol = f"{asset}USDT"
-            try:
-                await self.place_order(
-                    symbol=symbol, side=OrderSide.SELL,
-                    quantity=Decimal(str(qty)), agents=["liquidate"],
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("paper liquidate %s failed: %s", symbol, exc)
+        raise RuntimeError(
+            "arbitrary-balance liquidation is disabled; use the confirmed "
+            "managed-position liquidation workflow"
+        )
 
 
 paper_exchange = PaperExchange()

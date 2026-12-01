@@ -15,6 +15,61 @@ from app.trading import autopilot as autopilot_module
 from app.trading.autopilot import Autopilot
 
 
+async def test_trades_route_uses_independent_cursors(monkeypatch):
+    app = FastAPI()
+    app.include_router(routes.router)
+    calls = []
+
+    monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(ledger_mode="live", paper_trading=False))
+    monkeypatch.setattr(
+        routes.storage,
+        "closed_trades",
+        lambda **kwargs: calls.append(("closed", kwargs)) or [],
+    )
+    monkeypatch.setattr(
+        routes.storage,
+        "recent_orders",
+        lambda **kwargs: calls.append(("orders", kwargs)) or [],
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(
+            "/trades?mode=live&limit=25&closed_before_id=900&order_before_id=700"
+        )
+
+    assert response.status_code == 200
+    assert ("closed", {"limit": 26, "mode": "live", "before_id": 900}) in calls
+    assert ("orders", {"limit": 26, "mode": "live", "before_id": 700}) in calls
+
+
+async def test_trades_route_rejects_invalid_independent_cursors():
+    app = FastAPI()
+    app.include_router(routes.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/trades?closed_before_id=0")
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize(("requested_mode", "expected_mode"), [(None, "paper"), ("live", "live")])
+async def test_tick_summary_defaults_to_the_active_ledger(monkeypatch, requested_mode, expected_mode):
+    calls = []
+    monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(ledger_mode="paper"))
+    monkeypatch.setattr(
+        routes.storage,
+        "tick_summary",
+        lambda **kwargs: calls.append(kwargs) or {"mode": kwargs["mode"]},
+    )
+
+    result = await routes.tick_summary_history(
+        mode=requested_mode, since="2026-01-01", until="2026-01-02",
+    )
+
+    assert result == {"mode": expected_mode}
+    assert calls == [{
+        "mode": expected_mode, "since": "2026-01-01", "until": "2026-01-02",
+    }]
+
+
 @pytest.fixture
 def tick_api(monkeypatch):
     app = FastAPI()

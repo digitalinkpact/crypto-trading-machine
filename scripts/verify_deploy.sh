@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Read-only droplet parity check. Exits non-zero if the droplet does not match
-# the repo. Run AFTER `git pull --ff-only origin main` + bootstrap_droplet.sh:
+# the repo. Run after the gated docs/DEPLOY_FASTFORWARD_RUNBOOK.md deployment:
 #
 #   bash scripts/verify_deploy.sh [EXPECTED_COMMIT]
 #
@@ -23,7 +23,7 @@ ORIGIN_SHA=$(git rev-parse origin/main)
 EXPECTED=${1:-$ORIGIN_SHA}
 echo "HEAD=$HEAD_SHA  origin/main=$ORIGIN_SHA  expected=$EXPECTED"
 [[ "$HEAD_SHA" == "$EXPECTED"* || "$HEAD_SHA" == "$EXPECTED" ]] \
-  && pass "HEAD matches expected commit" || fail "HEAD != expected (run: git pull --ff-only origin main)"
+  && pass "HEAD matches expected commit" || fail "HEAD != expected (deploy only via docs/DEPLOY_FASTFORWARD_RUNBOOK.md)"
 [[ "$HEAD_SHA" == "$ORIGIN_SHA" ]] \
   && pass "HEAD == origin/main" || fail "HEAD != origin/main"
 if [[ -z "$(git status --porcelain)" ]]; then pass "working tree clean"; else
@@ -38,14 +38,14 @@ if systemctl is-active --quiet "$SERVICE"; then pass "$SERVICE is active"; else 
 UNIT_SRC="$APP_DIR/deploy/systemd/$SERVICE.service"
 UNIT_DST="/etc/systemd/system/$SERVICE.service"
 if diff -q "$UNIT_SRC" "$UNIT_DST" >/dev/null 2>&1; then pass "installed unit == repo unit"; else
-  fail "installed unit differs from $UNIT_SRC (re-run scripts/bootstrap_droplet.sh)"; fi
+  fail "installed unit differs from $UNIT_SRC (install via docs/DEPLOY_FASTFORWARD_RUNBOOK.md §9)"; fi
 # Only read the journal since the service last (re)started: BOT_REVISION is logged
 # once per start, and scanning the whole journal can take minutes on a long-lived box.
 SINCE=$(systemctl show "$SERVICE" -p ActiveEnterTimestamp --value 2>/dev/null)
 RUN_REV=$(timeout 60 journalctl -u "$SERVICE" --since "${SINCE:-1 hour ago}" --no-pager -o cat 2>/dev/null | grep -o 'BOT_REVISION=[0-9a-f]\{7,40\}' | tail -1 | cut -d= -f2)
 echo "journal BOT_REVISION=${RUN_REV:-<none>}"
 if [[ -n "$RUN_REV" && "$RUN_REV" == "$HEAD_SHA" ]]; then pass "running process loaded HEAD"; else
-  fail "running revision (${RUN_REV:-none}) != HEAD — restart: systemctl restart $SERVICE"; fi
+  fail "running revision (${RUN_REV:-none}) != HEAD — see docs/DEPLOY_FASTFORWARD_RUNBOOK.md §10"; fi
 systemctl status "$SERVICE" --no-pager -l | sed -n 1,12p
 
 echo; echo "== 4. win-rate report (must print BOTH definitions) =="

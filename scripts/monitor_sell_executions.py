@@ -15,10 +15,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
-DB_PATH = REPO_ROOT / "data" / "cache" / "trading.db"
 
 from app.exchange import BinanceUSClient
 from app.trading import audit_labels
+
+DB_PATH = audit_labels.default_db_path()
 
 
 def _conn() -> sqlite3.Connection:

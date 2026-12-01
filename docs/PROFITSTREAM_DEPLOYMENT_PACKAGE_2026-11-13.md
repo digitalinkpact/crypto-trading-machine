@@ -119,6 +119,11 @@ The existing `/var/backups/crypto-bot/4569263/` holds:
 - `trading-consistent.db` (8.85 GB, 2026-11-11 12:57 UTC; readable, WAL header, last tick 12:57:09Z).
 - A **5 GB `trading-incomplete.db` partial plus a stray `-journal`.** It is unusable and only uses disk space. Removing it is an owner decision; I did not touch it.
 
+**Historical commands below are not a current stop procedure.** Plain
+`systemctl stop` does not suppress watchdog recovery reliably; use the
+[coordinated operator stop and resume procedure](ARCHITECTURE.md#coordinated-operator-stop-and-resume)
+instead. Review rollback compatibility before acting.
+
 **Restore** (only if corruption is proven, with the service stopped):
 
 ```bash

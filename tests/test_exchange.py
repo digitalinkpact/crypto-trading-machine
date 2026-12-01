@@ -44,13 +44,23 @@ async def test_place_stop_loss_dry_run_does_not_call_exchange(client):
 
 @pytest.mark.asyncio
 async def test_place_stop_loss_live_uses_stop_params(monkeypatch):
+    from app.trading.autopilot import Autopilot
+
     settings = Settings(dry_run=False, paper_trading=False, live_mode=False)
     c = BinanceUSClient(settings=settings)
     c._spot = MagicMock()
-    c._spot.new_order.return_value = {"status": "NEW", "orderId": 7}
-    order = await c.place_stop_loss(
-        "ETHUSDT", Decimal("0.5"), Decimal("1800"), client_order_id="pstop-eth"
-    )
+    c._spot.new_order.return_value = {
+        "status": "NEW", "orderId": 7, "symbol": "ETHUSDT", "clientOrderId": "pstop-eth",
+    }
+    ap = Autopilot()
+    acquired, name, owner = ap._acquire_managed_position_guard("ETHUSDT", "test-stop")
+    assert acquired
+    try:
+        order = await c.place_stop_loss(
+            "ETHUSDT", Decimal("0.5"), Decimal("1800"), client_order_id="pstop-eth"
+        )
+    finally:
+        ap._release_managed_position_guard(name, owner)
     assert order.status is OrderStatus.NEW
     kwargs = c._spot.new_order.call_args.kwargs
     assert kwargs["type"] == "STOP_LOSS"
@@ -58,6 +68,7 @@ async def test_place_stop_loss_live_uses_stop_params(monkeypatch):
     assert kwargs["stopPrice"] == "1800"
     assert kwargs["quantity"] == "0.5"
     assert kwargs["newClientOrderId"] == "pstop-eth"
+    assert kwargs["newOrderRespType"] == "RESULT"
 
 
 @pytest.mark.asyncio

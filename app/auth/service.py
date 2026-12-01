@@ -94,36 +94,85 @@ def signup_open() -> bool:
     return storage.user_count() == 0
 
 
-def ip_is_allowlisted(ip: Optional[str]) -> bool:
-    s = get_settings()
-    if not s.auth_ip_allowlist or not ip:
-        return False
-    allowed = {x.strip() for x in s.auth_ip_allowlist.split(",") if x.strip()}
-    if ip in allowed:
-        return True
-    # Also accept CIDR ranges.
+_Address = ipaddress.IPv4Address | ipaddress.IPv6Address
+_Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_ip(value: object) -> Optional[_Address]:
+    if not isinstance(value, str):
+        return None
     try:
-        ip_obj = ipaddress.ip_address(ip)
+        return ipaddress.ip_address(value.strip())
     except ValueError:
-        return False
-    for entry in allowed:
-        if "/" in entry:
-            try:
-                if ip_obj in ipaddress.ip_network(entry, strict=False):
-                    return True
-            except ValueError:
-                continue
-    return False
+        return None
+
+
+def _trusted_proxy_networks() -> tuple[_Network, ...]:
+    """Parse AUTH_TRUSTED_PROXIES. Any invalid or catch-all entry disables
+    forwarded-header trust entirely rather than trusting a partial list."""
+    networks: list[_Network] = []
+    for entry in (item.strip() for item in get_settings().auth_trusted_proxies.split(",")):
+        if not entry:
+            continue
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            log.error("AUTH_TRUSTED_PROXIES contains an invalid entry; forwarded headers are ignored")
+            return ()
+        if network.prefixlen == 0:
+            log.error("AUTH_TRUSTED_PROXIES must not trust every address; forwarded headers are ignored")
+            return ()
+        networks.append(network)
+    return tuple(networks)
+
+
+def _is_trusted(address: _Address, networks: tuple[_Network, ...]) -> bool:
+    return any(address.version == network.version and address in network for network in networks)
+
+
+def _trusted_peer(request: Request) -> tuple[Optional[_Address], tuple[_Network, ...]]:
+    """(validated immediate peer, trusted networks) — networks is empty unless
+    the peer itself is a configured trusted proxy."""
+    peer = _parse_ip(request.client.host if request.client else None)
+    if peer is None:
+        return None, ()
+    networks = _trusted_proxy_networks()
+    return (peer, networks) if networks and _is_trusted(peer, networks) else (peer, ())
 
 
 def client_ip(request: Request) -> Optional[str]:
-    """Trust X-Forwarded-For only when force_https is on (i.e. behind proxy)."""
-    s = get_settings()
-    if s.force_https:
-        xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            return xff.split(",")[0].strip()
-    return request.client.host if request.client else None
+    """Client address for audit records.
+
+    X-Forwarded-For is honoured only when the immediate connection peer is a
+    configured trusted proxy (AUTH_TRUSTED_PROXIES); FORCE_HTTPS never implies
+    proxy trust. The chain is walked right-to-left past trusted proxies; a
+    missing, repeated or malformed header falls back to the peer address.
+    """
+    peer, networks = _trusted_peer(request)
+    if peer is None:
+        return None
+    if not networks:
+        return str(peer)
+    values = request.headers.getlist("x-forwarded-for")
+    if len(values) != 1:
+        return str(peer)
+    hops = [_parse_ip(item) for item in values[0].split(",")]
+    if not hops or any(hop is None for hop in hops):
+        return str(peer)
+    for hop in reversed(hops):
+        if not _is_trusted(hop, networks):
+            return str(hop)
+    return str(hops[0])
+
+
+def request_scheme(request: Request) -> str:
+    """Request scheme; X-Forwarded-Proto is honoured only from a trusted proxy."""
+    _peer, networks = _trusted_peer(request)
+    if networks:
+        values = request.headers.getlist("x-forwarded-proto")
+        if len(values) == 1 and values[0].strip().lower() in {"http", "https"}:
+            return values[0].strip().lower()
+    return request.url.scheme
 
 
 # ── Session helpers ───────────────────────────────────────────────────

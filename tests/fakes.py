@@ -28,9 +28,11 @@ class FakeExchange:
     def __init__(self) -> None:
         self.open: dict[str, dict] = {}        # coid -> raw open order
         self.filled: dict[str, dict] = {}       # coid -> raw filled order
+        self.terminal: dict[str, dict] = {}     # coid -> canceled/expired order
         self.placed: list[dict] = []
         self.canceled: list[str] = []
         self.fail_place: bool = False
+        self.fail_cancel: bool = False
         self._next_id = 1000
         self.trades: dict[str, list[dict]] = {}   # orderId -> myTrades rows
         self.fail_my_trades: bool = False
@@ -68,7 +70,7 @@ class FakeExchange:
         raw = {
             "symbol": symbol, "clientOrderId": coid, "orderId": self._next_id,
             "type": "STOP_LOSS", "side": side.value, "origQty": str(q),
-            "stopPrice": str(stop_price), "status": "NEW", "_locked": str(lock),
+            "stopPrice": str(stop_price), "status": "NEW", "executedQty": "0", "_locked": str(lock),
         }
         self.open[coid] = raw
         self.placed.append(raw)
@@ -80,6 +82,8 @@ class FakeExchange:
 
     async def cancel_order(self, symbol: str, client_order_id: str) -> dict:
         self.canceled.append(client_order_id)
+        if self.fail_cancel:
+            raise RuntimeError("simulated exchange cancel failure")
         raw = self.open.pop(client_order_id, None)
         if raw is None:
             raise FakeOrderNotFound(client_order_id)
@@ -87,13 +91,24 @@ class FakeExchange:
         lk = Decimal(str(raw.get("_locked", "0")))
         self._bal[base]["locked"] -= lk
         self._bal[base]["free"] += lk            # release the lock back to free
+        raw["status"] = "CANCELED"
+        raw["executedQty"] = "0"
+        self.terminal[client_order_id] = raw
         return {"status": "CANCELED", "origClientOrderId": client_order_id}
 
     async def open_orders(self, symbol: Optional[str] = None) -> list[dict]:
         return [o for o in self.open.values() if symbol is None or o["symbol"] == symbol]
 
     async def get_order(self, symbol: str, client_order_id: str) -> Optional[dict]:
-        return self.open.get(client_order_id) or self.filled.get(client_order_id)
+        return (
+            self.open.get(client_order_id)
+            or self.filled.get(client_order_id)
+            or self.terminal.get(client_order_id)
+        )
+
+    async def get_order_by_client_id(self, symbol: str, client_order_id: str):
+        order = await self.get_order(symbol, client_order_id)
+        return ("found", order) if order else ("confirmed_absent", None)
 
     def seed_fill(
         self,
@@ -161,5 +176,5 @@ class FakeExchange:
         self.open[client_order_id] = {
             "symbol": symbol, "clientOrderId": client_order_id, "orderId": self._next_id,
             "type": "STOP_LOSS", "side": "SELL", "origQty": qty, "stopPrice": stop,
-            "status": "NEW", "_locked": "0",
+            "status": "NEW", "executedQty": "0", "_locked": "0",
         }

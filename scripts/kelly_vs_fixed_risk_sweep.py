@@ -25,7 +25,7 @@ from app.sizing.kelly import kelly_fraction
 
 
 def _conn() -> sqlite3.Connection:
-    db = get_settings().data_cache_dir / "trading.db"
+    db = get_settings().trading_database_path
     if not db.exists():
         raise SystemExit(f"no DB at {db}")
     c = sqlite3.connect(db)

@@ -78,6 +78,19 @@ def test_execution_defaults_are_more_permissive():
     assert s.aggressive_max_open_positions == 12
 
 
+def test_authoritative_database_path_isolated_by_mode(tmp_path, monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.delenv("LIVE_MODE", raising=False)
+    monkeypatch.delenv("PAPER_TRADING", raising=False)
+    monkeypatch.delenv("DRY_RUN", raising=False)
+    live = Settings(_env_file=None, data_cache_dir=tmp_path, trading_mode="live")
+    paper = Settings(_env_file=None, data_cache_dir=tmp_path, trading_mode="simulation")
+
+    assert live.trading_database_path == (tmp_path / "trading.db").resolve()
+    assert paper.trading_database_path == (tmp_path / "simulation" / "trading.db").resolve()
+
+
 def test_live_mode_forces_live_flags():
     s = Settings(_env_file=None, live_mode=True)
     assert s.live_mode is True

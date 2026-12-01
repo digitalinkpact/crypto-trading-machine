@@ -1,16 +1,39 @@
-# Fast-forward deployment runbook (reviewed repair candidate)
+# Fast-forward deployment runbook (human-approved, gated)
 
 Operator-run, step by step, as root on the droplet. Paste each step's output
-for review before running the next. **Stop at the first failed check.**
+for review before running the next. **Stop at the first failed check.** Nothing
+in this runbook enables live BUYs.
 
-Never use `scripts/deploy-now.sh` (it runs `git reset --hard`, forces trading
-flags into `.env`, and overwrites the unit) or `scripts/bootstrap_droplet.sh`
-(reinstalls deps and restarts) for this deployment.
+## Prohibited methods
 
-This deployment does **not** enable live BUYs. `LIVE_BUYS_ENABLED` is a
-separate, explicitly approved change.
+- `scripts/deploy-now.sh` is **retired**: it now refuses and performs no action.
+  It used to run `git reset --hard`, write trading flags into the repo `.env`,
+  append the `copilot-deploy` key to root's `authorized_keys`, overwrite the
+  unit and restart without a backup or operator stop.
+- `scripts/bootstrap_droplet.sh` is for first-time provisioning only and refuses
+  when an installation exists.
+- Never run `git reset --hard`, `git clean`, `git checkout -f`, `git stash` or
+  `git pull` (non-`--ff-only`) in `/opt/crypto-trading-machine`.
+- Never add, remove or edit SSH keys as part of a deployment (see §SSH keys).
+- Never deploy with `LIVE_BUYS_ENABLED=true`; enabling live BUYs is a separate,
+  explicitly approved change made only after this runbook completes.
 
-## 0. Preflight (read-only) — gate for everything below
+## What is verified where
+
+| Check | Status |
+|---|---|
+| Retired `deploy-now.sh` refuses; `bootstrap_droplet.sh` refuses on existing installs | LOCAL — `tests/test_deploy_tooling_safety.py` |
+| `scripts/deploy_gate.py` fails closed on revision, worktree, LIVE_BUYS, operator-stop, `crypto-bot-risk`/process, backup and rehearsal prerequisites; `--verify-running` fails closed unless every safety-critical process started after the fast-forward | LOCAL — same tests (systemd and /proc are simulated) |
+| Migration rehearsal procedure (§7) writes only to the copy and applies the release's additive schema | LOCAL — exercised on a temporary database |
+| Watchdog control semantics (`stopped-v1` suppresses restarts) | LOCAL — `tests/test_watchdog_control.py`, `tests/test_watchdog_script.py` |
+| Deployed revision, env file contents, unit files, whether `crypto-bot-risk` is installed/enabled/active, `RISK_LOOP_IN_PROCESS_ENABLED`, DB size, startup migration time, holdings, SSH keys | **PRODUCTION — UNVERIFIED** until checked in the steps below |
+
+Passing the gate proves only the local prerequisites it checks.
+
+## 0. Approval and preflight (read-only)
+
+Record the approved 40-character commit, the approver and the time before
+starting. Do not substitute a branch name, tag or abbreviated hash.
 
 ```bash
 TARGET=<full 40-char hash approved for deployment>
@@ -27,7 +50,7 @@ Stop if any of these hold:
 - unresolved order intents or `order_outcome_unknown` present;
 - local live positions differ from exchange holdings, or open orders without the `pstop-` prefix are unexplained;
 - an active `drawdown_halt` / `emergency_halt` / `tick_protection` without a known reason;
-- **`LIVE_BUYS_ENABLED=true`** — deploying would activate live BUYs; requires explicit approval first;
+- **`LIVE_BUYS_ENABLED=true`** in `/var/lib/crypto-bot/.env`;
 - signed Binance.US calls fail, or `canTrade` is not `True`.
 
 ## 1. Variables and backup directory
@@ -41,10 +64,11 @@ BK=/root/ps-backup-$TS
 REPO_OWNER=$(stat -c %U "$APP/.git")
 DB=$APP/data/cache/trading.db
 install -d -m 700 "$BK"
+echo "$TARGET approved-by=<name> at=$TS" > "$BK/approval.txt"
 df -h / "$APP" ; du -h "$DB"* ; echo "backup dir: $BK owner of repo: $REPO_OWNER"
 ```
 
-Require free space ≥ 3× the DB size.
+Require free space ≥ 3× the DB size (backup + rehearsal copy + headroom).
 
 ## 2. Preserve git state (no changes)
 
@@ -67,57 +91,26 @@ for u in crypto-bot crypto-bot-risk crypto-bot-watchdog.service crypto-bot-watch
   systemctl is-enabled "$u" > "$BK/systemd/$u.enabled" 2>&1 || true
 done
 cp -a /var/lib/crypto-bot/.env "$BK/env.bak" && chmod 600 "$BK/env.bak"
+grep -c '^LIVE_BUYS_ENABLED=' /var/lib/crypto-bot/.env || true   # count only; never print the file
+for u in crypto-bot.service crypto-bot-risk.service crypto-bot-watchdog.service crypto-bot-watchdog.timer; do
+  printf '%s load=%s enabled=%s active=%s\n' "$u" \
+    "$(systemctl show -p LoadState --value "$u")" \
+    "$(systemctl is-enabled "$u" 2>/dev/null || echo none)" \
+    "$(systemctl show -p ActiveState --value "$u")"
+done | tee "$BK/services-before.txt"
+pgrep -af 'app.main:app|app.trading.risk_loop' | tee "$BK/processes-before.txt" || true
 ls -la "$BK" "$BK/systemd"
 ```
 
-The env backup is never printed.
+The env backup is never printed. `services-before.txt` is the operator
+evidence the gate uses to decide whether `crypto-bot-risk` must be running
+again after the deployment. Stop if `crypto-bot-risk` is anything other than
+`active` or `inactive` (for example `failed` or `activating`): resolve that
+first. Record whether the in-process risk loop is disabled
+(`RISK_LOOP_IN_PROCESS_ENABLED=false`) without printing the env file:
+`grep -c '^RISK_LOOP_IN_PROCESS_ENABLED=false' /var/lib/crypto-bot/.env`.
 
-## 4. Pause restart automation
-
-The watchdog timer restarts `crypto-bot` whenever `/healthz` fails; pause it so
-it cannot race the controlled restart. Leave `crypto-bot-risk.service` (if
-active) running — it keeps app-side exits alive and is serialized with the
-in-process risk loop by the `risk_loop` kv lock.
-
-```bash
-systemctl stop crypto-bot-watchdog.timer
-systemctl is-active crypto-bot-watchdog.timer crypto-bot-watchdog.service || true
-```
-
-## 5. Online database backup + verification
-
-Use only the reviewed, timeout-bounded SQLite backup utility. It opens the live
-database read-only, uses SQLite's backup API, verifies integrity/counts, writes
-SHA-256, and atomically promotes a temporary destination.
-
-Create the backup with:
-
-```bash
-runuser -u cryptobot -- "$APP/.venv/bin/python" \
-  -m scripts.backup_trading_db "$DB" "$BK/trading.db" \
-  --timeout 30 --max-seconds 3600
-```
-
-The utility creates a temporary destination, verifies `quick_check(1)`, compares
-key table counts with the live source, calculates SHA-256, and only promotes the
-destination after every check passes. Live-write count drift is reported without
-invalidating an otherwise integrity-valid snapshot. It fails without replacing a
-valid destination if verification fails.
-
-For an existing unexplained backup process:
-
-- Do not terminate or start another backup while it is under investigation.
-- Record PID, PPID, start time, command, CPU, RSS, open source/destination/WAL
-  descriptors, destination size, and I/O counters.
-- Compare destination size and I/O counters over a bounded interval.
-- Do not open or verify the destination as a normal writer; use a bounded
-  read-only connection only after confirming it is safe and the journal is stable.
-- Escalate if the destination does not grow or does not close its journal.
-
-> `runuser -u cryptobot` needs write access to `$BK`; if it fails, run the
-> backup as root instead (root can read the DB).
-
-## 6. Fetch and verify the target commit
+## 4. Fetch the target and fetch the release tooling (read-only)
 
 ```bash
 cd "$APP"
@@ -126,91 +119,323 @@ sudo -u "$REPO_OWNER" git cat-file -t "$TARGET"                     # expect: co
 sudo -u "$REPO_OWNER" git merge-base --is-ancestor HEAD "$TARGET" && echo FAST-FORWARD-OK
 sudo -u "$REPO_OWNER" git merge-base --is-ancestor "$TARGET" origin/main && echo TARGET-ON-MAIN
 sudo -u "$REPO_OWNER" git diff --stat HEAD "$TARGET"
-sudo -u "$REPO_OWNER" git diff --quiet HEAD "$TARGET" -- requirements.txt deploy/ && echo "deps+units unchanged"
+sudo -u "$REPO_OWNER" git diff --name-only HEAD "$TARGET" -- requirements.txt deploy/ | tee "$BK/deps_units_changed.txt"
+git -C "$APP" show "$TARGET:scripts/deploy_gate.py"       > /root/deploy_gate.py
+git -C "$APP" show "$TARGET:scripts/watchdog_control.sh"  > /root/watchdog_control.sh
 ```
 
-Stop unless both `FAST-FORWARD-OK` and `TARGET-ON-MAIN` print, and the file
-list matches the reviewed change set exactly.
+Stop unless both `FAST-FORWARD-OK` and `TARGET-ON-MAIN` print and the file
+list matches the reviewed change set exactly. If `requirements.txt` changed,
+stop: dependency installation needs its own reviewed procedure. Unit changes
+listed in `deps_units_changed.txt` are installed in §10.
 
-## 7. Fast-forward (tracked files only)
+## 5. Coordinated operator stop
+
+The watchdog would otherwise restart `crypto-bot` during the deployment. Older
+deployed watchdogs ignore the control state, so the timer is stopped as well.
+`watchdog_control.sh stop` records the durable stop intent **before** stopping
+the service.
+
+```bash
+systemctl stop crypto-bot-watchdog.timer
+install -d -m 700 /var/lib/crypto-bot-watchdog      # created by the new unit's StateDirectory later
+bash /root/watchdog_control.sh stop                 # writes stopped-v1, then stops crypto-bot
+bash /root/watchdog_control.sh status               # expect: stopped
+systemctl is-active crypto-bot crypto-bot-watchdog.timer crypto-bot-risk || true
+```
+
+While `crypto-bot` is stopped, app-side stop-loss/take-profit/trailing exits
+run only if `crypto-bot-risk.service` is active; otherwise positions rely on
+exchange-native stops (if enabled). Keep the stop window short.
+
+`crypto-bot-risk` (if it was running) keeps running **the current code** during
+the backup and rehearsal. That is consistent: no new code is on disk until §10.
+It is stopped in §8, immediately before the gate, because an old process must
+never run after the fast-forward (it would ignore the new position guards,
+quarantines and reconciliation records, and could lazily import new modules
+into old code). From §8 until §11 no app-side exits run at all.
+
+## 6. Online database backup + independent verification
+
+```bash
+runuser -u cryptobot -- "$APP/.venv/bin/python" \
+  -m scripts.backup_trading_db "$DB" "$BK/trading.db" \
+  --timeout 30 --max-seconds 3600 2>&1 | tee "$BK/backup.log"
+grep -qx 'BACKUP OK' "$BK/backup.log"
+sha256sum "$BK/trading.db" | tee "$BK/trading.db.sha256"
+"$APP/.venv/bin/python" - "$BK/trading.db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro&immutable=1", uri=True)
+print("independent quick_check:", con.execute("PRAGMA quick_check").fetchall()[:3])
+PY
+```
+
+The utility verifies `quick_check(1)`, table counts and SHA-256 before it
+atomically promotes the backup. The `sha256sum` and the independent read-only
+`quick_check` above are the separate verification; both must succeed.
+
+> `runuser -u cryptobot` needs write access to `$BK`; if it fails, run the
+> backup as root instead (root can read the DB).
+
+For an existing unexplained backup process: do not terminate it or start
+another; record PID, PPID, start time, command, CPU, RSS, open source,
+destination and WAL descriptors, destination size and I/O counters; compare
+over a bounded interval; escalate if it does not progress.
+
+## 7. Migration rehearsal on an isolated copy
+
+The target's startup migrations run automatically when the service starts. They
+are additive in this release (`reconciliation_states`, four indexes,
+`user_version` stays 1) but index creation on a large DB blocks writers and
+delays `/healthz`. Measure it on a copy. The command refuses unless the
+resolved database is the copy; `env -i` and `APP_ENV_FILE=/dev/null` keep the
+live env file and credentials out of the process.
+
+```bash
+RH=$(mktemp -d /root/ps-rehearsal.XXXXXX)
+install -d -m 700 "$RH/code" "$RH/data/simulation"
+git -C "$APP" archive "$TARGET" | tar -x -C "$RH/code"
+cp --sparse=always "$BK/trading.db" "$RH/data/simulation/trading.db"
+cd "$RH/code"
+env -i PATH=/usr/bin:/bin HOME="$RH" APP_ENV_FILE=/dev/null DATA_CACHE_DIR="$RH/data" \
+  "$APP/.venv/bin/python" - "$RH/data/simulation/trading.db" "$TARGET" <<'PY' | tee "$BK/migration-rehearsal.txt"
+import sqlite3, sys, time
+from pathlib import Path
+expected, target = Path(sys.argv[1]).resolve(), sys.argv[2]
+from app.config import get_settings
+actual = get_settings().trading_database_path
+if actual != expected:
+    sys.exit(f"REHEARSAL REFUSED: settings resolve the database to {actual}, not the copy")
+started = time.monotonic()
+from app.storage.db import storage  # runs the target's startup migrations on the copy only
+elapsed = time.monotonic() - started
+con = sqlite3.connect(f"file:{expected}?mode=ro", uri=True)
+integrity = [row[0] for row in con.execute("PRAGMA integrity_check")]
+version = con.execute("PRAGMA user_version").fetchone()[0]
+tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master")}
+print(f"startup migration seconds: {elapsed:.1f}")
+print(f"integrity_check: {integrity[:3]}  user_version: {version}")
+missing = {"reconciliation_states", "ix_tick_runs_status", "ix_tick_runs_mode_started",
+           "ix_orders_mode_id", "ix_closed_trades_mode_id"} - tables
+print("missing expected objects:", sorted(missing))
+if integrity == ["ok"] and version == 1 and not missing:
+    print(f"REHEARSAL OK target={target}")
+else:
+    sys.exit("REHEARSAL FAILED")
+PY
+cd / && rm -rf "$RH"
+```
+
+The expected-object list is specific to this release; update it with the
+release's reviewed migrations. If the measured time is long, plan for the
+service being unhealthy for that long after start (the watchdog stays stopped
+until §13). From §8 to §11 no app-side exit coverage exists; budget the
+rehearsed migration time into that window.
+
+## 8. Stop crypto-bot-risk (no old code may survive the fast-forward)
+
+```bash
+systemctl stop crypto-bot-risk.service 2>/dev/null || true
+for u in crypto-bot.service crypto-bot-risk.service crypto-bot-watchdog.service crypto-bot-watchdog.timer; do
+  echo "$u $(systemctl show -p LoadState --value "$u")/$(systemctl show -p ActiveState --value "$u")"
+done
+pgrep -af 'app.main:app|app.trading.risk_loop' && { echo "STOP: app process still running" >&2; exit 1; } || echo "no app processes"
+```
+
+Every unit must report `inactive` (or `not-found`); do not rely on the exit
+status of `systemctl stop`. Any other state, or any listed process, means stop
+and investigate. The gate re-checks this from systemd and /proc.
+
+## 9. Deployment gate (read-only, must pass)
+
+```bash
+python3 /root/deploy_gate.py --target "$TARGET" --backup-dir "$BK" 2>&1 | tee "$BK/gate.log"
+```
+
+It refuses unless: the target is a full hash, exists, is a fast-forward of the
+recorded HEAD and is on `origin/main`; no tracked file is modified and no
+untracked file is new; the target adds no path that already exists on disk;
+`LIVE_BUYS_ENABLED` is not enabled (service env file, repo `.env`, installed
+unit, target unit); the operator stop is recorded; `crypto-bot`,
+`crypto-bot-risk`, the watchdog service and timer are inactive (systemd); no
+main, risk or app-directory python process is running (/proc);
+`$BK/services-before.txt` records all four units with an unambiguous
+`crypto-bot-risk` state (operator evidence); the backup log, SHA-256,
+independent checksum and rehearsal record match the target; the backup
+postdates the stop. It has no override.
+
+## 10. Fast-forward (tracked files only) and unit installation
 
 ```bash
 sudo -u "$REPO_OWNER" git merge --ff-only "$TARGET"
 sudo -u "$REPO_OWNER" git rev-parse HEAD        # must equal $TARGET
-sudo -u "$REPO_OWNER" git status --porcelain    # must be empty except $BK/git_status.txt-approved untracked files
-runuser -u cryptobot -- "$APP/.venv/bin/python" -m py_compile app/trading/startup.py app/storage/db.py scripts/check_live_buy_readiness.py && echo COMPILE-OK
+sudo -u "$REPO_OWNER" git status --porcelain    # must equal $BK/git_status.txt
+runuser -u cryptobot -- "$APP/.venv/bin/python" -m py_compile app/trading/startup.py app/storage/db.py app/trading/risk_loop.py scripts/check_live_buy_readiness.py && echo COMPILE-OK
 ```
 
-`merge --ff-only` refuses rather than overwriting local changes; untracked
-files are untouched. Requirements and units are unchanged, so no `pip install`
-and no `daemon-reload`.
-
-## 8. Controlled restart
-
-Expected startup behavior (from `app/main.py` lifespan):
-
-1. single-instance `fcntl` lock on `data/cache/.crypto-bot.lock` (a second instance fails to start);
-2. Binance.US filter preload;
-3. `verify_before_trading`: seeds **only missing** `drawdown_halt` / `emergency_halt` / `tick_protection` rows as inactive (logs `startup initialized missing halt state(s)`), preserves legacy drawdown halts, halts entries on pending intents, reconciliation mismatches, unexpected open orders or missing stops;
-4. price stream → in-process risk loop (may immediately send **protective SELLs** for positions already past stop/TP) → scheduler → ticks.
-
-New BUYs cannot be sent while `LIVE_BUYS_ENABLED=false`. Expected
-interruption: roughly 5–60 s of app-side exit coverage (none if the separate
-risk service is active, which keeps running).
+`merge --ff-only` refuses rather than overwriting local changes. Install only
+the unit files listed in `$BK/deps_units_changed.txt`, then reload:
 
 ```bash
-systemctl restart crypto-bot
+while read -r f; do case "$f" in deploy/systemd/*) install -m 644 "$APP/$f" "/etc/systemd/system/$(basename "$f")";; esac; done < "$BK/deps_units_changed.txt"
+systemctl daemon-reload
+systemctl cat crypto-bot-watchdog.service | grep -E 'StateDirectory|APP_ENV_FILE'
+systemctl cat crypto-bot-risk.service >/dev/null 2>&1 && systemctl cat crypto-bot-risk.service | grep -E 'ExecStart|WorkingDirectory|APP_ENV_FILE'
+```
+
+Do not start the watchdog timer here.
+
+## 11. Controlled start: main service first, then crypto-bot-risk
+
+Startup (from `app/main.py` lifespan): single-instance lock; startup migrations
+(timed in §7); Binance.US filter preload; `verify_before_trading` (seeds only
+missing halt rows, halts entries on pending intents, reconciliation mismatches,
+unexpected open orders or missing stops); price stream → risk loop (may
+immediately send **protective SELLs**) → scheduler → ticks.
+
+The main service starts alone so its startup migrations finish before any
+other process opens the database.
+
+```bash
+systemctl start crypto-bot
 sleep 20
 systemctl show crypto-bot -p ActiveState -p SubState -p MainPID -p NRestarts
 grep -E "TRADING MODE|startup initialized missing halt|EMERGENCY HALT|startup|CRITICAL|Traceback" "$APP/logs/uvicorn.log" | tail -n 30
+curl -fsS localhost:8000/healthz
 ```
 
-## 9. Post-deployment verification
+Continue only when `crypto-bot` is `active`, `/healthz` answers and the log
+shows no traceback. Then, **only if `services-before.txt` recorded
+`crypto-bot-risk.service ... active=active`**:
 
 ```bash
+systemctl start crypto-bot-risk.service
+sleep 10
+systemctl show crypto-bot-risk -p ActiveState -p SubState -p MainPID -p NRestarts
+```
+
+If it was not running before, leave it stopped (the in-process loop covers
+exits). Never start it without that evidence.
+
+## 12. Post-deployment verification (watchdog still stopped)
+
+```bash
+python3 /root/deploy_gate.py --verify-running --target "$TARGET" --backup-dir "$BK" 2>&1 | tee "$BK/running.log"
 pgrep -fc "uvicorn app.main:app"                               # must be 1
 ss -ltnpH 'sport = :8000'                                      # pid must equal MainPID
-sudo -u "$REPO_OWNER" git -C "$APP" rev-parse HEAD             # must equal $TARGET
-curl -fsS localhost:8000/healthz
 TARGET=$TARGET bash /root/preflight_readonly.sh 2>&1 | tee "$BK/postflight.log"
-runuser -u cryptobot -- env APP_ENV_FILE=/var/lib/crypto-bot/.env "$APP/.venv/bin/python" -m scripts.check_live_buy_readiness
+runuser -u cryptobot -- env APP_ENV_FILE=/var/lib/crypto-bot/.env "$APP/.venv/bin/python" -m scripts.check_live_buy_readiness \
+  --service-state "$(systemctl is-active crypto-bot.service)" \
+  --service-pid "$(systemctl show -p MainPID --value crypto-bot.service)"   # add --verify-exchange for read-only balance/open-order checks
 ```
 
-Required in the postflight:
+`--verify-running` refuses unless HEAD is the target and the latest HEAD move
+was to the target; `crypto-bot` is active with a MainPID that started after
+that move, from `$APP`; `crypto-bot-risk` matches its recorded state (running
+the same way, or still stopped); no app process older than the move survives;
+the watchdog is still held stopped; `LIVE_BUYS_ENABLED` is still false. A
+logged `BOT_REVISION` is **not** evidence of the loaded code — the app reads
+`git rev-parse HEAD` when it logs, so an old process would print the new hash.
 
-- the three halt rows are present; previously active ones are **still active**;
-- `integrity_check` `ok`; positions and open orders identical to the preflight (except protective SELLs you can account for);
-- `risk_loop_last_run` age < 2 min; `autopilot_last_completed_tick` advancing after the next tick;
-- no new `EMERGENCY HALT` lines unless explained.
+Also required: the three halt rows are present and previously active ones are
+**still active**; `integrity_check` `ok`; positions and open orders identical
+to the preflight (except protective SELLs you can account for); no unexpected
+quarantine, reconciliation record or unresolved order intent;
+`risk_loop_last_run` age < 2 min; ticks advancing; no unexplained
+`EMERGENCY HALT`. Any doubt: keep the watchdog stopped and roll back (§14).
 
-Then re-enable restart automation:
+## 13. Re-enable automatic recovery
+
+Only after §12 passes:
 
 ```bash
+bash "$APP/scripts/watchdog_control.sh" resume     # authorizes recovery; does not start anything
 systemctl start crypto-bot-watchdog.timer && systemctl is-active crypto-bot-watchdog.timer
 ```
 
-## 10. Rollback (code only — never restore an old DB over newer activity)
+The watchdog restarts only `crypto-bot`; `crypto-bot-risk` relies on its own
+`Restart=always`.
+
+## 14. Rollback (coordinated code + database, all services together)
+
+Rolling back code alone is **not** sufficient after this release: older code
+can open the database (the schema change is additive, `user_version` stays 1)
+but ignores `reconciliation_states`, managed-position quarantine records and
+the newer lock semantics, so it would not enforce those BUY gates. No service
+may stay on the newer code while another runs the older code.
+
+Prerequisites: `LIVE_BUYS_ENABLED=false` (verify, never print the file);
+the §6 backup and its checksums; a record of current halts, reconciliation
+records, quarantines and pending order intents (preflight output).
 
 ```bash
 cd /opt/crypto-trading-machine
 PREV=$(cat "$BK/prev_commit")
 systemctl stop crypto-bot-watchdog.timer
-if ! sudo -u "$REPO_OWNER" git merge-base --is-ancestor HEAD "$PREV"; then
-  echo "REFUSING ROLLBACK: $PREV is not a fast-forward target from HEAD" >&2
-  exit 1
-fi
-sudo -u "$REPO_OWNER" git merge --ff-only "$PREV"
-systemctl restart crypto-bot
+bash scripts/watchdog_control.sh stop                 # records stop intent, stops crypto-bot
+systemctl stop crypto-bot-risk.service 2>/dev/null || true
+for u in crypto-bot.service crypto-bot-risk.service crypto-bot-watchdog.service crypto-bot-watchdog.timer; do
+  echo "$u $(systemctl show -p ActiveState --value "$u")"     # every one must be inactive
+done
+pgrep -af 'app.main:app|app.trading.risk_loop' && { echo "REFUSING: app process still running" >&2; exit 1; }
+sudo -u "$REPO_OWNER" git merge-base --is-ancestor "$PREV" HEAD || { echo "REFUSING: $PREV is not an ancestor of HEAD" >&2; exit 1; }
+test -z "$(sudo -u "$REPO_OWNER" git status --porcelain --untracked-files=no)" || { echo "REFUSING: tracked changes present" >&2; exit 1; }
+sudo -u "$REPO_OWNER" git switch --detach "$PREV"     # refuses rather than overwrite local changes
+for u in crypto-bot.service crypto-bot-risk.service crypto-bot-watchdog.service crypto-bot-watchdog.timer; do
+  [ -f "$BK/systemd/$u" ] && install -m 644 "$BK/systemd/$u" "/etc/systemd/system/$u"
+done
+systemctl daemon-reload
+systemctl start crypto-bot                            # main first, as in §11
+# only if services-before.txt recorded crypto-bot-risk active=active:
+#   systemctl start crypto-bot-risk.service
+python3 /root/deploy_gate.py --verify-running --target "$PREV" --backup-dir "$BK"
 ```
 
-- Rollback is fast-forward-only. It does not overwrite local modifications or untracked files.
-- The seeded inactive halt rows are harmless to the previous code (every reader checks `.get("active")`); leave them.
-- Restore `$BK/env.bak` or `$BK/systemd/*` only if those files were changed (this deployment changes neither).
-- Restore `$BK/trading.db` **only** if the live DB fails `integrity_check` **and** `orders`, `order_intents`, `closed_trades` and `positions` show no activity after the backup time; otherwise keep the live DB and reconcile from Binance.US.
+- `--verify-running --target "$PREV"` must pass: both services started after
+  the switch to `$PREV` and nothing older survives.
+- Keep the live database. Restore `$BK/trading.db` **only** if the live DB
+  fails `integrity_check` **and** `orders`, `order_intents`, `closed_trades`
+  and `positions` show no activity after the backup; never restore an older
+  DB over newer trading activity. Then reconcile from Binance.US.
+- Before any later re-enable of live BUYs on the older code, manually review
+  every unresolved reconciliation record, quarantine and pending intent that
+  the older code does not read.
+- Restore `$BK/env.bak` only if the env file was changed.
+- The older watchdog (if `$PREV` predates the control state) ignores
+  `watchdog_control.sh`; start its timer only after verification.
+
+## SSH keys (review, not part of deployment)
+
+Two public keys are tracked in the repository; no private key is tracked or in
+history:
+
+| File | Comment | Fingerprint |
+|---|---|---|
+| `scripts/copilot-deploy.pub` | `copilot-deploy` | `SHA256:SBmCwHtVs7HLScSp6axUyAE4gpnb+BCvAw/u73oyU9o` |
+| `deploy/k` | `profitstream-deploy-20261121` (committed as "temporary") | `SHA256:Vl1fUUpSIpL7CuUERxQhkztHFRauYxlPNNU6VLdmI9M` |
+
+The retired `deploy-now.sh` appended `copilot-deploy` to `/root/.ssh/authorized_keys`
+on every host where it ran. No deployment step in this runbook depends on either key.
+
+Owner review (operator, outside any deployment window):
+
+1. List authorized keys with fingerprints, without editing:
+   `for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do [ -f "$f" ] && ssh-keygen -lf "$f"; done`
+2. For each match above, record who holds the private key, its purpose and
+   whether it is still needed. Check GitHub deploy keys for the repository too.
+3. If a key has no documented owner or need, revoke it: confirm a separate,
+   working administrative login first; back up the file; remove exactly that
+   line (match the full key, not the comment); `sshd -t`; verify login with the
+   remaining key from a second session before closing the first; record the
+   change. Rotate any key whose private half may have been shared.
+4. Remove the public-key files from the repository in a reviewed commit once
+   their status is decided.
 
 ## Emergency: block new BUYs, keep protection
 
-`LIVE_BUYS_ENABLED=false` (the state this runbook deploys in) already blocks
-every BUY at the exchange wrapper and the final gate. Do not stop
-`crypto-bot` or `crypto-bot-risk` merely to stop BUYs — that also stops
-app-side stop-loss/take-profit/trailing exits.
+`LIVE_BUYS_ENABLED=false` already blocks every BUY at the exchange wrapper and
+the final gate. Do not stop `crypto-bot` or `crypto-bot-risk` merely to stop
+BUYs — that also stops app-side stop-loss/take-profit/trailing exits. For a
+deliberate full stop that the watchdog will not undo, use
+`bash scripts/watchdog_control.sh stop`; resume with `resume` and start the
+service explicitly.

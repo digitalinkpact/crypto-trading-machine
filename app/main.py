@@ -39,6 +39,11 @@ def _log_trading_mode(settings) -> None:
         )
     elif settings.live_mode and settings.live_buys_enabled:
         log.critical("LIVE TRADING ARMED — new BUY orders are allowed")
+    if settings.auth_ip_allowlist.strip():
+        log.warning(
+            "AUTH_IP_ALLOWLIST is set but no longer bypasses authentication; "
+            "every request requires a session. Remove it from the env file."
+        )
 
 
 async def _log_price_diagnostic(settings) -> None:

@@ -6,11 +6,13 @@ file lives under `data/trading.db` next to the OHLCV cache.
 from __future__ import annotations
 
 import json
+import math
 import os
 import pickle
 import sqlite3
 import tempfile
 import threading
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -24,6 +26,32 @@ from app.logging_setup import get_logger
 
 log = get_logger(__name__)
 
+LIVE_BUY_RECONCILIATION_LOCK = "live_buy_reconciliation"
+MANAGED_POSITION_LOCK_PREFIX = "managed_position:"
+
+
+def managed_position_lock_name(symbol: str, mode: str = "live") -> str:
+    return f"{MANAGED_POSITION_LOCK_PREFIX}{mode.lower()}:{symbol.upper()}"
+
+
+def _pid_owner(owner: str | None) -> bool:
+    return bool(owner and owner.split("-", 1)[0].isdigit())
+
+
+def _fail_closed_lock(name: str) -> bool:
+    return (
+        name in {LIVE_BUY_RECONCILIATION_LOCK, "autopilot_tick"}
+        or name.startswith(MANAGED_POSITION_LOCK_PREFIX)
+    )
+
+
+def _non_expiring_live_owner_lock(name: str, owner: str | None) -> bool:
+    return (
+        name == LIVE_BUY_RECONCILIATION_LOCK
+        or name.startswith(MANAGED_POSITION_LOCK_PREFIX)
+        or (name == "autopilot_tick" and _pid_owner(owner))
+    )
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tick_runs (
@@ -36,6 +64,8 @@ CREATE TABLE IF NOT EXISTS tick_runs (
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_tick_runs_started ON tick_runs(started_at);
+CREATE INDEX IF NOT EXISTS ix_tick_runs_mode_started ON tick_runs(mode, started_at DESC);
+CREATE INDEX IF NOT EXISTS ix_tick_runs_status ON tick_runs(status);
 
 CREATE TABLE IF NOT EXISTS order_intents (
     client_order_id TEXT PRIMARY KEY,
@@ -52,6 +82,19 @@ CREATE TABLE IF NOT EXISTS order_intents (
 
 -- Independent exchange verification of live orders (app/trading/fill_reconcile.py).
 -- One row per client order id, upserted on every check; never touches orders.
+CREATE TABLE IF NOT EXISTS reconciliation_states (
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    position_qty TEXT,
+    exchange_qty TEXT,
+    entry_ts TEXT,
+    snapshot TEXT,
+    evidence TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (mode, symbol)
+);
 CREATE TABLE IF NOT EXISTS fill_reconciliation (
     client_order_id TEXT PRIMARY KEY,
     mode TEXT NOT NULL,
@@ -89,6 +132,7 @@ CREATE TABLE IF NOT EXISTS orders (
     agents TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_orders_ts ON orders(ts);
+CREATE INDEX IF NOT EXISTS ix_orders_mode_id ON orders(mode, id DESC);
 
 CREATE TABLE IF NOT EXISTS positions (
     symbol TEXT NOT NULL,
@@ -115,6 +159,7 @@ CREATE TABLE IF NOT EXISTS closed_trades (
     exit_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_closed_trades_exit ON closed_trades(exit_ts);
+CREATE INDEX IF NOT EXISTS ix_closed_trades_mode_id ON closed_trades(mode, id DESC);
 
 CREATE TABLE IF NOT EXISTS agent_stats (
     agent TEXT PRIMARY KEY,
@@ -353,10 +398,7 @@ class Storage:
 
     def __init__(self, path: Optional[Path] = None) -> None:
         settings = get_settings()
-        directory = settings.data_cache_dir
-        if settings.paper_trading:
-            directory = directory / "simulation"
-        self._path = path or (directory / "trading.db")
+        self._path = path or settings.trading_database_path
         if running_under_pytest():
             temp_root = Path(tempfile.gettempdir()).resolve()
             resolved = self._path.resolve()
@@ -497,6 +539,49 @@ class Storage:
                  result["mode"], result["source"], result["status"], json.dumps(result, default=str)),
             )
 
+    def tick_summary(
+        self,
+        mode: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+    ) -> dict:
+        """Authoritative tick count summary; tick_audit symbol rows are excluded."""
+        allowed = {"EXECUTED", "BLOCKED", "FAILED", "SKIPPED"}
+        with self._lock, self._conn() as c:
+            clauses = ["(? IS NULL OR mode=?)", "(? IS NULL OR started_at>=?)", "(? IS NULL OR started_at<=?)"]
+            params = [mode, mode, since, since, until, until]
+            rows = c.execute(
+                "SELECT status, COUNT(*) AS n FROM tick_runs WHERE " + " AND ".join(clauses) + " GROUP BY status",
+                tuple(params),
+            ).fetchall()
+            total_row = c.execute(
+                "SELECT COUNT(*) AS n FROM tick_runs WHERE " + " AND ".join(clauses),
+                tuple(params),
+            ).fetchone()
+        counts = {status: 0 for status in allowed}
+        unknown = 0
+        for row in rows:
+            status = str(row["status"] or "UNKNOWN").upper()
+            if status in allowed:
+                counts[status] = int(row["n"])
+            else:
+                unknown += int(row["n"])
+        total = int(total_row["n"] if total_row else 0)
+        accounted = sum(counts.values()) + unknown
+        return {
+            "total": total,
+            "executed": counts["EXECUTED"],
+            "blocked": counts["BLOCKED"],
+            "failed": counts["FAILED"],
+            "skipped": counts["SKIPPED"],
+            "unknown": unknown,
+            "mode": mode,
+            "since": since,
+            "until": until,
+            "accounted": accounted,
+            "reconciles": accounted == total,
+        }
+
     def recent_tick_runs(self, limit: int = 20, mode: Optional[str] = None) -> list[dict]:
         with self._lock, self._conn() as connection:
             rows = connection.execute(
@@ -634,6 +719,9 @@ class Storage:
         app instances sharing this DB cannot both run a guarded section (e.g. an
         autopilot tick) at the same time. ``ttl_seconds`` is a crash safety net;
         callers should still release explicitly in a ``finally`` block.
+        Reconciliation/live-BUY, managed-position, and PID-owned autopilot-tick
+        locks are stricter: a live owner keeps them past lease expiry, and
+        malformed lock state fails closed.
         """
         import time
 
@@ -648,13 +736,48 @@ class Storage:
                         data = json.loads(row["value"])
                         existing_owner = data.get("owner")
                         lease_expires = float(data.get("expires", 0))
-                        if lease_expires > now:
-                            if _owner_is_alive(existing_owner):
+                        fail_closed = _fail_closed_lock(name)
+                        if fail_closed and (
+                            not isinstance(existing_owner, str)
+                            or not existing_owner
+                            or not math.isfinite(lease_expires)
+                        ):
+                            c.execute("COMMIT")
+                            return False
+                        if name.startswith(MANAGED_POSITION_LOCK_PREFIX):
+                            if data.get("quarantined") is True:
                                 c.execute("COMMIT")
                                 return False
-                    except (json.JSONDecodeError, ValueError, TypeError):
+                            if data.get("quarantined", False) is not False:
+                                c.execute("COMMIT")
+                                return False
+                            if not _owner_is_alive(existing_owner):
+                                data.update(
+                                    quarantined=True,
+                                    quarantine_reason="guard owner died before release",
+                                    quarantined_at=_now(),
+                                )
+                                c.execute(
+                                    "UPDATE kv SET value=? WHERE key=?",
+                                    (json.dumps(data), key),
+                                )
+                                c.execute("COMMIT")
+                                return False
+                        if _owner_is_alive(existing_owner) and (
+                            lease_expires > now
+                            or _non_expiring_live_owner_lock(name, existing_owner)
+                        ):
+                            c.execute("COMMIT")
+                            return False
+                    except (AttributeError, json.JSONDecodeError, ValueError, TypeError):
+                        if _fail_closed_lock(name):
+                            c.execute("COMMIT")
+                            return False
                         pass  # corrupt lock row — treat as free
-                payload = json.dumps({"owner": owner, "expires": now + ttl_seconds})
+                record = {"owner": owner, "expires": now + ttl_seconds}
+                if name.startswith(MANAGED_POSITION_LOCK_PREFIX):
+                    record.update(created_at=_now(), quarantined=False)
+                payload = json.dumps(record)
                 c.execute(
                     "INSERT INTO kv(key,value) VALUES(?,?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -678,11 +801,229 @@ class Storage:
                 return
             try:
                 data = json.loads(row["value"])
-                if data.get("owner") != owner:
-                    return  # held by someone else — don't steal it
-            except json.JSONDecodeError:
-                pass
+                if (
+                    not isinstance(data, dict)
+                    or data.get("owner") != owner
+                    or (
+                        name.startswith(MANAGED_POSITION_LOCK_PREFIX)
+                        and data.get("quarantined", False) is not False
+                    )
+                ):
+                    return  # held by someone else or ownership cannot be verified
+            except (json.JSONDecodeError, TypeError):
+                return  # corrupted lock state is never cleared speculatively
             c.execute("DELETE FROM kv WHERE key=?", (key,))
+
+    def quarantine_managed_position(
+        self, name: str, owner: str, *, reason: str, client_order_id: str | None = None
+    ) -> None:
+        if not name.startswith(MANAGED_POSITION_LOCK_PREFIX) or not reason:
+            raise ValueError("invalid managed-position quarantine")
+        key = f"lock:{name}"
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+            if not row:
+                raise RuntimeError("managed-position lock is missing")
+            data = json.loads(row["value"])
+            if not isinstance(data, dict) or data.get("owner") != owner:
+                raise RuntimeError("managed-position lock ownership is unknown")
+            data.update(quarantined=True, quarantine_reason=reason, quarantined_at=_now())
+            if client_order_id:
+                data["client_order_id"] = client_order_id
+            c.execute("UPDATE kv SET value=? WHERE key=?", (json.dumps(data), key))
+
+    def note_managed_position_operation(
+        self, name: str, owner: str, *, operation: str, client_order_id: str | None
+    ) -> None:
+        key = f"lock:{name}"
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+            if not row:
+                raise RuntimeError("managed-position lock is missing")
+            data = json.loads(row["value"])
+            if (
+                not isinstance(data, dict)
+                or data.get("owner") != owner
+                or data.get("quarantined") is not False
+            ):
+                raise RuntimeError("managed-position lock is quarantined or invalid")
+            data.update(operation=operation, operation_started_at=_now())
+            if client_order_id:
+                data["client_order_id"] = client_order_id
+            c.execute("UPDATE kv SET value=? WHERE key=?", (json.dumps(data), key))
+
+    def managed_position_recovery_snapshot(self, symbol: str) -> dict:
+        symbol = symbol.upper()
+        key = f"lock:{managed_position_lock_name(symbol)}"
+        with self._lock, self._conn() as c:
+            row = c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+            if not row:
+                raise RuntimeError("position quarantine is missing")
+            guard = json.loads(row["value"])
+            position = c.execute(
+                "SELECT * FROM positions WHERE mode='live' AND symbol=?", (symbol,)
+            ).fetchone()
+            intents = c.execute(
+                "SELECT * FROM order_intents WHERE mode='live' AND symbol=? ORDER BY client_order_id",
+                (symbol,),
+            ).fetchall()
+            return {
+                "guard": guard,
+                "local_position": dict(position) if position else None,
+                "local_intents": [dict(intent) for intent in intents],
+            }
+
+    def recover_managed_position(self, symbol: str, evidence: dict) -> str:
+        """Release a quarantined guard only after explicit, recorded operator review."""
+        symbol = symbol.upper()
+        if not symbol.endswith("USDT") or not isinstance(evidence, dict):
+            raise ValueError("invalid symbol or evidence")
+        for key in ("reviewed_by", "verified_at", "verification_notes"):
+            if not isinstance(evidence.get(key), str) or not evidence[key].strip():
+                raise ValueError(f"missing recovery evidence: {key}")
+        if evidence.get("independently_verified") is not True:
+            raise ValueError("independent verification is required")
+        try:
+            verified_at = datetime.fromisoformat(evidence["verified_at"])
+        except ValueError as exc:
+            raise ValueError("invalid verification timestamp") from exc
+        if verified_at.tzinfo is None or verified_at > datetime.now(timezone.utc):
+            raise ValueError("verification timestamp must be timezone-aware and not in the future")
+        if evidence.get("open_orders") != []:
+            raise ValueError("open orders must be verified absent")
+        history = evidence.get("order_history")
+        fills = evidence.get("fills")
+        balance = evidence.get("balance")
+        if not isinstance(history, list) or not isinstance(fills, list) or not isinstance(balance, dict):
+            raise ValueError("order history, fills and balance evidence are required")
+
+        def quantity(value: Any) -> Decimal:
+            try:
+                result = Decimal(str(value))
+                if not result.is_finite() or result < 0:
+                    raise ValueError("invalid quantity")
+                return result
+            except (ArithmeticError, TypeError, ValueError) as exc:
+                raise ValueError("invalid quantity") from exc
+
+        if balance.get("asset") != symbol.removesuffix("USDT"):
+            raise ValueError("balance asset does not match symbol")
+        free = quantity(balance.get("free"))
+        locked = quantity(balance.get("locked"))
+        if locked != 0:
+            raise ValueError("locked balance is not zero")
+        fills_by_order: dict[str, Decimal] = {}
+        for fill in fills:
+            if (
+                not isinstance(fill, dict) or fill.get("orderId") is None
+                or fill.get("symbol") != symbol
+            ):
+                raise ValueError("invalid fill evidence")
+            order_id = str(fill["orderId"])
+            fills_by_order[order_id] = fills_by_order.get(order_id, Decimal("0")) + quantity(fill.get("qty"))
+        history_ids = set()
+        client_ids = set()
+        for order in history:
+            if (
+                not isinstance(order, dict) or order.get("orderId") is None
+                or order.get("symbol") != symbol
+            ):
+                raise ValueError("invalid order history evidence")
+            order_id = str(order["orderId"])
+            if order_id in history_ids or order.get("status") not in {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}:
+                raise ValueError("order history contains duplicate or nonterminal orders")
+            history_ids.add(order_id)
+            client_ids.add(str(order.get("clientOrderId") or ""))
+            if quantity(order.get("executedQty")) != fills_by_order.get(order_id, Decimal("0")):
+                raise ValueError("order execution and fills do not match")
+        if set(fills_by_order) - history_ids:
+            raise ValueError("fill evidence contains unknown orders")
+
+        key = f"lock:{managed_position_lock_name(symbol)}"
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+            if not row:
+                raise RuntimeError("position quarantine is missing")
+            guard = json.loads(row["value"])
+            if not isinstance(guard, dict) or not isinstance(guard.get("owner"), str):
+                raise RuntimeError("position quarantine is corrupt")
+            try:
+                valid_expiry = math.isfinite(float(guard["expires"]))
+            except (KeyError, TypeError, ValueError):
+                valid_expiry = False
+            if not valid_expiry or type(guard.get("quarantined")) is not bool:
+                raise RuntimeError("position quarantine state is corrupt")
+            if guard["quarantined"] and (
+                not isinstance(guard.get("quarantine_reason"), str)
+                or not guard["quarantine_reason"].strip()
+                or not isinstance(guard.get("quarantined_at"), str)
+            ):
+                raise RuntimeError("position quarantine state is corrupt")
+            if evidence.get("guard") != guard:
+                raise ValueError("quarantine evidence is stale")
+            owner = guard["owner"].split("-", 1)[0]
+            if not owner.isdigit():
+                raise RuntimeError("position lock owner cannot be verified")
+            try:
+                os.kill(int(owner), 0)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                raise RuntimeError("position lock owner liveness is ambiguous") from exc
+            else:
+                raise RuntimeError("position lock owner is still alive")
+            started = guard.get("operation_started_at") or guard.get("created_at")
+            try:
+                started_at = datetime.fromisoformat(started)
+                if started_at.tzinfo is None or verified_at < started_at:
+                    raise ValueError
+                if guard.get("quarantined_at"):
+                    quarantined_at = datetime.fromisoformat(guard["quarantined_at"])
+                    if quarantined_at.tzinfo is None or verified_at < quarantined_at:
+                        raise ValueError
+            except (TypeError, ValueError) as exc:
+                raise ValueError("verification predates the operation or quarantine") from exc
+            client_order_id = guard.get("client_order_id")
+            if client_order_id and client_order_id not in client_ids:
+                raise ValueError("associated client order ID is not in verified order history")
+            position = c.execute(
+                "SELECT * FROM positions WHERE mode='live' AND symbol=?", (symbol,)
+            ).fetchone()
+            position = dict(position) if position else None
+            intents = [
+                dict(item) for item in c.execute(
+                    "SELECT * FROM order_intents WHERE mode='live' AND symbol=? ORDER BY client_order_id",
+                    (symbol,),
+                ).fetchall()
+            ]
+            if evidence.get("local_position") != position or evidence.get("local_intents") != intents:
+                raise ValueError("local position or intent evidence is stale")
+            if any(
+                item["status"] not in {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
+                or item["recorded"] not in {0, 1}
+                or (item["status"] == "FILLED" and not item["recorded"])
+                for item in intents
+            ):
+                raise ValueError("unresolved order intents remain")
+            if free != quantity(position["qty"] if position else 0):
+                raise ValueError("exchange balance and recorded position do not match")
+            event_id = uuid.uuid4().hex
+            if not guard["quarantined"]:
+                guard.update(
+                    quarantined=True,
+                    quarantine_reason="guard owner died before release",
+                    quarantined_at=_now(),
+                )
+            record = {"symbol": symbol, "guard": guard, "evidence": evidence, "recovered_at": _now()}
+            c.execute(
+                "INSERT INTO kv(key,value) VALUES(?,?)",
+                (f"managed_position_recovery:{event_id}", json.dumps(record)),
+            )
+            c.execute("DELETE FROM kv WHERE key=?", (key,))
+            return event_id
 
     # ── Orders ───────────────────────────────────────────────────────
     def order_by_client_id(self, mode: str, client_order_id: str) -> Optional[dict]:
@@ -719,6 +1060,153 @@ class Storage:
                 "SELECT * FROM fill_reconciliation WHERE client_order_id=?", (client_order_id,),
             ).fetchone()
         return dict(row) if row else None
+
+    def mark_reconciliation_unresolved(
+        self,
+        *,
+        mode: str,
+        symbol: str,
+        reason: str,
+        position_qty: Optional[Decimal | float] = None,
+        exchange_qty: Optional[Decimal | float] = None,
+        entry_ts: Optional[str] = None,
+        snapshot: Optional[dict] = None,
+        evidence: Optional[dict] = None,
+    ) -> None:
+        """Persist reconciliation uncertainty without deleting a position or claiming an exit."""
+        with self._lock, self._conn() as connection:
+            connection.execute(
+                "INSERT INTO reconciliation_states"
+                "(mode,symbol,status,reason,position_qty,exchange_qty,entry_ts,snapshot,evidence,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(mode,symbol) DO UPDATE SET "
+                "status=excluded.status,reason=excluded.reason,position_qty=excluded.position_qty,"
+                "exchange_qty=excluded.exchange_qty,entry_ts=excluded.entry_ts,"
+                "snapshot=excluded.snapshot,evidence=excluded.evidence,updated_at=excluded.updated_at",
+                (mode, symbol, "UNRESOLVED", reason,
+                 str(position_qty) if position_qty is not None else None,
+                 str(exchange_qty) if exchange_qty is not None else None,
+                 entry_ts,
+                 json.dumps(snapshot or {}, default=str),
+                 json.dumps(evidence or {}, default=str),
+                 _now()),
+            )
+
+    def clear_reconciliation_unresolved(self, mode: str, symbol: str) -> None:
+        with self._lock, self._conn() as connection:
+            connection.execute(
+                "DELETE FROM reconciliation_states WHERE mode=? AND symbol=?",
+                (mode, symbol),
+            )
+
+    def resolve_reconciliation_record(
+        self,
+        *,
+        mode: str,
+        symbol: str,
+        expected_reason: str,
+        expected_updated_at: str,
+        evidence: dict,
+        require_symbol_idle: bool,
+    ) -> bool:
+        """Atomically clear one reconciliation record on verified evidence.
+
+        Refuses (returns False) unless the record still has exactly the reason
+        and timestamp the caller verified; with ``require_symbol_idle`` it also
+        refuses while the symbol has a managed-position guard (in use or
+        quarantined) or any unresolved order intent. Every clearance writes an
+        immutable ``reconciliation_recovery:<id>`` audit row in the same
+        transaction, so a recovery is never silent and never repeats.
+        """
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute(
+                "SELECT * FROM reconciliation_states WHERE mode=? AND symbol=?",
+                (mode, symbol),
+            ).fetchone()
+            if not row or row["reason"] != expected_reason or row["updated_at"] != expected_updated_at:
+                c.execute("COMMIT")
+                return False
+            if require_symbol_idle:
+                guard = c.execute(
+                    "SELECT 1 FROM kv WHERE key=?",
+                    (f"lock:{managed_position_lock_name(symbol, mode)}",),
+                ).fetchone()
+                pending = c.execute(
+                    "SELECT 1 FROM order_intents WHERE mode=? AND symbol=? AND "
+                    "(status IN ('SUBMITTING','UNKNOWN','NEW','PARTIALLY_FILLED') "
+                    "OR (status='FILLED' AND recorded=0)) LIMIT 1",
+                    (mode, symbol),
+                ).fetchone()
+                if guard or pending:
+                    c.execute("COMMIT")
+                    return False
+            record = {
+                "mode": mode, "symbol": symbol, "record": dict(row),
+                "evidence": evidence, "recovered_at": _now(),
+            }
+            c.execute(
+                "INSERT INTO kv(key,value) VALUES(?,?)",
+                (f"reconciliation_recovery:{uuid.uuid4().hex}", json.dumps(record, default=str)),
+            )
+            c.execute("DELETE FROM reconciliation_states WHERE mode=? AND symbol=?", (mode, symbol))
+            c.execute("COMMIT")
+            return True
+
+    def order_intent_activity_since(self, *, mode: str, symbol: str, since: str) -> bool:
+        """Whether any order intent for the symbol changed at or after `since`."""
+        with self._lock, self._conn() as c:
+            row = c.execute(
+                "SELECT 1 FROM order_intents WHERE mode=? AND symbol=? AND updated_at>=? LIMIT 1",
+                (mode, symbol, since),
+            ).fetchone()
+        return row is not None
+
+    def closed_trade_exists(self, *, mode: str, symbol: str, entry_ts: str) -> bool:
+        with self._lock, self._conn() as c:
+            row = c.execute(
+                "SELECT 1 FROM closed_trades WHERE mode=? AND symbol=? AND entry_ts=? LIMIT 1",
+                (mode, symbol, entry_ts),
+            ).fetchone()
+        return row is not None
+
+    def reconciliation_states(self, mode: Optional[str] = None) -> list[dict]:
+        with self._lock, self._conn() as connection:
+            if mode is None:
+                rows = connection.execute(
+                    "SELECT * FROM reconciliation_states ORDER BY updated_at DESC"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM reconciliation_states WHERE mode=? ORDER BY updated_at DESC",
+                    (mode,),
+                ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            for name in ("snapshot", "evidence"):
+                try:
+                    item[name] = json.loads(item[name])
+                except (TypeError, json.JSONDecodeError):
+                    item[name] = {"corrupt": True, "raw": item[name]}
+            result.append(item)
+        return result
+
+    def reconciliation_state(self, mode: str, symbol: str) -> Optional[dict]:
+        with self._lock, self._conn() as connection:
+            row = connection.execute(
+                "SELECT * FROM reconciliation_states WHERE mode=? AND symbol=?",
+                (mode, symbol),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        for name in ("snapshot", "evidence"):
+            try:
+                item[name] = json.loads(item[name])
+            except (TypeError, json.JSONDecodeError):
+                item[name] = {"corrupt": True, "raw": item[name]}
+        return item
 
     def fill_reconciliations(self, mode: str, limit: int = 100) -> list[dict]:
         with self._lock, self._conn() as connection:
@@ -757,14 +1245,36 @@ class Storage:
         entry_fee_usdt=None, exit_fee_usdt=None, fee=0, mfe_pct=None, mae_pct=None,
         status="FILLED", response=None,
     ) -> bool:
+        from app.financial import financial_decimal, live_position_values
         from app.trading.risk import infer_exit_reason
 
+        qty = financial_decimal(qty, "fill quantity", positive=True)
+        position_qty = financial_decimal(position_qty, "fill position quantity", positive=True)
+        price = financial_decimal(price, "fill price", positive=True)
+        financial_decimal(qty * price, "fill notional", positive=True)
+        financial_decimal(position_qty * price, "fill position value", positive=True)
+        financial_decimal(fee, "fill fee")
+        if entry_fee_usdt is not None:
+            financial_decimal(entry_fee_usdt, "entry fee")
+        if exit_fee_usdt is not None:
+            financial_decimal(exit_fee_usdt, "exit fee")
+        if side not in {"BUY", "SELL"}:
+            raise ValueError("invalid live fill side")
         with self.transaction(), self._conn() as connection:
             existing = connection.execute(
                 "SELECT id FROM orders WHERE mode='live' AND client_order_id=?", (client_order_id,),
             ).fetchone()
             if existing:
                 return False
+            current = self.get_position(symbol, mode="live")
+            if current is not None:
+                existing_qty, existing_price = live_position_values(current)
+                if side == "BUY":
+                    financial_decimal(existing_qty + position_qty, "combined position quantity", positive=True)
+                    financial_decimal(
+                        existing_qty * existing_price + position_qty * price,
+                        "combined position value", positive=True,
+                    )
             self.record_order(mode="live", symbol=symbol, side=side, qty=qty, price=price,
                               fee=fee, client_order_id=client_order_id, agents=agents, status=status)
             if side == "BUY":
@@ -812,12 +1322,74 @@ class Storage:
         return {"recorded": row["total"], "filled": row["filled"] or 0,
                 "legacy_unknown": row["legacy_unknown"] or 0, "pending": len(self.pending_order_intents(mode))}
 
-    def recent_orders(self, limit: int = 100, mode: Optional[str] = None) -> list[dict]:
+    def recent_orders(
+        self,
+        limit: int = 100,
+        mode: Optional[str] = None,
+        before_id: Optional[int] = None,
+    ) -> list[dict]:
+        limit = max(1, min(int(limit), 1000))
         with self._lock, self._conn() as c:
             rows = c.execute(
-                "SELECT * FROM orders WHERE (? IS NULL OR mode=?) ORDER BY id DESC LIMIT ?", (mode, mode, limit)
+                "SELECT * FROM orders WHERE (? IS NULL OR mode=?) "
+                "AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?",
+                (mode, mode, before_id, before_id, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def verified_sell_orders_after(
+        self,
+        *,
+        mode: str,
+        symbol: str,
+        entry_ts: str,
+        limit: int = 500,
+    ) -> list[dict]:
+        """Return SELL orders whose independent fill reconciliation is terminal and verified."""
+        limit = max(1, min(int(limit), 5000))
+        with self._lock, self._conn() as c:
+            rows = c.execute(
+                "SELECT o.* FROM orders o "
+                "JOIN fill_reconciliation r ON r.client_order_id=o.client_order_id "
+                "WHERE o.mode=? AND o.symbol=? AND o.side='SELL' "
+                "AND (?='' OR o.ts>=?) "
+                "AND r.stage IN ('FILLED_VERIFIED','PARTIAL_TERMINAL_VERIFIED') "
+                "ORDER BY o.id DESC LIMIT ?",
+                (mode, symbol, entry_ts, entry_ts, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def verified_unrecorded_sell_intents_after(
+        self,
+        *,
+        mode: str,
+        symbol: str,
+        limit: int = 5000,
+    ) -> list[dict]:
+        """Return verified SELL fills whose intent has not yet been booked locally."""
+        limit = max(1, min(int(limit), 5000))
+        with self._lock, self._conn() as c:
+            rows = c.execute(
+                "SELECT i.client_order_id,i.mode,i.symbol,i.side,i.qty,i.status,i.updated_at,"
+                "r.exchange_order_id,r.exchange_status,r.stage,r.trade_qty,r.trade_quote_qty,"
+                "r.commission,r.trade_count,r.checked_at "
+                "FROM order_intents i JOIN fill_reconciliation r "
+                "ON r.client_order_id=i.client_order_id "
+                "WHERE i.mode=? AND i.symbol=? AND i.side='SELL' AND i.recorded=0 "
+                "AND r.stage IN ('FILLED_VERIFIED','PARTIAL_TERMINAL_VERIFIED') "
+                "AND r.discrepancy='exchange_fill_not_recorded' "
+                "ORDER BY i.updated_at ASC LIMIT ?",
+                (mode, symbol, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def orders_count(self, mode: Optional[str] = None) -> int:
+        with self._lock, self._conn() as c:
+            row = c.execute(
+                "SELECT COUNT(*) AS n FROM orders WHERE (? IS NULL OR mode=?)",
+                (mode, mode),
+            ).fetchone()
+        return int(row["n"] if row else 0)
 
     # ── Positions ────────────────────────────────────────────────────
     def open_position(
@@ -1170,12 +1742,28 @@ class Storage:
                 ).fetchone()
         return float(row["s"]) if row else 0.0
 
-    def closed_trades(self, limit: int = 100) -> list[dict]:
+    def closed_trades(
+        self,
+        limit: int = 100,
+        mode: Optional[str] = None,
+        before_id: Optional[int] = None,
+    ) -> list[dict]:
+        limit = max(1, min(int(limit), 1000))
         with self._lock, self._conn() as c:
             rows = c.execute(
-                "SELECT * FROM closed_trades ORDER BY id DESC LIMIT ?", (limit,)
+                "SELECT * FROM closed_trades WHERE (? IS NULL OR mode=?) "
+                "AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?",
+                (mode, mode, before_id, before_id, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def closed_trades_count(self, mode: Optional[str] = None) -> int:
+        with self._lock, self._conn() as c:
+            row = c.execute(
+                "SELECT COUNT(*) AS n FROM closed_trades WHERE (? IS NULL OR mode=?)",
+                (mode, mode),
+            ).fetchone()
+        return int(row["n"] if row else 0)
 
     def closed_positions(self, limit: int = 100, mode: Optional[str] = None) -> list[dict]:
         """Return the most recent closed POSITIONS (not partial-exit rows).

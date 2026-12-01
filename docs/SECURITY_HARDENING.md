@@ -16,11 +16,41 @@ chmod 600 /opt/crypto-trading-machine/.env
 
 ## 2. App protection
 
-All routes except /healthz and /health require a login session
-(app/auth/middleware.py). Set a long random `SESSION_SECRET` in .env
-(`python -c "import secrets; print(secrets.token_urlsafe(48))"`), set `BASE_URL`
-and `FORCE_HTTPS=true` behind a TLS-terminating proxy, and optionally restrict
-`AUTH_IP_ALLOWLIST`. Reset a password with `python -m scripts.reset_password`.
+All routes except /healthz, /health and the /auth/* pages require a login
+session (app/auth/middleware.py). **No IP address bypasses this**: the former
+`AUTH_IP_ALLOWLIST` bypass was removed because a client could spoof
+`X-Forwarded-For` (trusted whenever `FORCE_HTTPS=true`) and because an IP-based
+bypass lets any website submit privileged forms from an allow-listed browser.
+`AUTH_IP_ALLOWLIST` is now ignored (a startup warning is logged if it is set).
+Privileged routes additionally keep their own checks: the manual tick requires
+a session, same-origin and `X-Tick-Confirmation`; liquidation and drawdown
+recovery require typed confirmations; trading-mode changes are always refused.
+
+Set a long random `SESSION_SECRET` in .env
+(`python -c "import secrets; print(secrets.token_urlsafe(48))"`) and `BASE_URL`.
+Reset a password with `python -m scripts.reset_password`.
+
+### Reverse proxy (recommended for remote access)
+
+Terminate TLS in a reverse proxy on the same host and keep port 8000 closed
+in the firewall:
+
+- `FORCE_HTTPS=true` — HTTPS-only cookies and HTTP→HTTPS redirects. On its own
+  it does **not** trust any forwarded header.
+- `AUTH_TRUSTED_PROXIES=127.0.0.1` — the proxy's address(es) as seen by the app
+  (comma-separated IPs or CIDRs). `X-Forwarded-For` / `X-Forwarded-Proto` are
+  honoured only when the TCP peer is listed; the client is the right-most
+  untrusted `X-Forwarded-For` hop. Missing, repeated or malformed headers fall
+  back to the peer address. Any invalid or catch-all (`0.0.0.0/0`, `::/0`) entry
+  disables forwarded-header trust entirely. These addresses are used for audit
+  records and the HTTPS redirect only — never to grant access.
+- The proxy must overwrite (not append to) client-supplied forwarding headers,
+  e.g. nginx `proxy_set_header X-Forwarded-For $remote_addr;` and
+  `proxy_set_header X-Forwarded-Proto $scheme;`.
+- uvicorn also applies its own proxy-header handling for peers in
+  `FORWARDED_ALLOW_IPS` (default `127.0.0.1`). With no local proxy, pass
+  `--no-proxy-headers` (or set `FORWARDED_ALLOW_IPS` to the proxy only) so a
+  local process cannot rewrite the client address.
 
 Then restart:
 
@@ -35,12 +65,15 @@ Run the hardening script once as root:
 ```bash
 cd /opt/crypto-trading-machine
 chmod +x scripts/harden_server.sh
-SSH_PORT=22 ALLOW_APP_PORT=8000 ./scripts/harden_server.sh
+SSH_PORT=22 ./scripts/harden_server.sh
 ```
 
 This script:
 
-- Enables UFW with deny-by-default inbound policy
+- Enables UFW with deny-by-default inbound policy; the app port is **closed**
+  unless `ALLOW_APP_PORT=8000` is passed explicitly (direct exposure is not
+  recommended — use a TLS reverse proxy). Re-running it resets UFW, so add any
+  proxy port (e.g. `ufw allow 443/tcp`) afterwards.
 - Enables fail2ban
 - Enables unattended security upgrades
 - Disables SSH password login and root SSH login
@@ -63,7 +96,8 @@ systemctl restart crypto-bot
 
 ## 5. Access control
 
-- Prefer private access (VPN, IP allowlist, or tunnel).
+- Prefer private access (VPN, SSH tunnel, or a firewall/proxy-level IP
+  restriction). Application login is always required in addition.
 - If public, place app behind reverse proxy with HTTPS.
 - Do not expose admin surface without authentication.
 

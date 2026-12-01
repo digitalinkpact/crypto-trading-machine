@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -16,17 +17,64 @@ import pandas as pd
 from binance.spot import Spot  # type: ignore[import-untyped]
 
 from app.config import Settings, Timeframe, TradingMode, get_settings, running_under_pytest
+from app.financial import financial_decimal
 from app.logging_setup import get_logger
+from app.trading.execution_context import position_guards
 
 from .models import Order, OrderSide, OrderStatus, OrderType
 from .telemetry import exchange_telemetry
 
 log = get_logger(__name__)
+_inflight_guarded_calls: set[object] = set()
+_inflight_guarded_calls_lock = threading.Lock()
+_guarded_tasks: set[asyncio.Task] = set()
+# Operations whose failure can leave a specific order's outcome unknown. Only
+# these are tied to a managed-position guard (begin/shield/quarantine), and only
+# through their explicit `symbol=` keyword. Read-only account, ticker, market
+# data, open-order and trade reads never quarantine a position; their callers
+# decide how to fail closed.
+_ORDER_OUTCOME_OPERATIONS = frozenset({
+    "place_order", "place_stop_loss", "cancel_order", "order_confirmation",
+})
+
+
+class InvalidOrderResponse(ValueError):
+    """An exchange order response cannot establish the submitted order's outcome."""
 
 
 def _new_client_order_id(prefix: str = "ctm") -> str:
     """Idempotency key for orders. Binance.US allows up to 36 chars."""
     return f"{prefix}-{uuid.uuid4().hex[:24]}"
+
+
+def _validate_order_financial_response(raw: Any) -> None:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid exchange order response")
+    values = {}
+    for key in ("origQty", "executedQty", "cummulativeQuoteQty", "price", "stopPrice"):
+        if key in raw:
+            values[key] = financial_decimal(raw[key], f"order {key}")
+    if "origQty" in values and "executedQty" in values and values["executedQty"] > values["origQty"]:
+        raise ValueError("executed quantity exceeds original order quantity")
+    if raw.get("status") in {"FILLED", "PARTIALLY_FILLED"} and (
+        "executedQty" not in values or values["executedQty"] == 0
+    ):
+        raise ValueError("filled order has no valid executed quantity")
+    if "fills" in raw:
+        if not isinstance(raw["fills"], list):
+            raise ValueError("invalid order fills")
+        fill_qty = Decimal("0")
+        for fill in raw["fills"]:
+            if not isinstance(fill, dict):
+                raise ValueError("invalid order fill")
+            qty = financial_decimal(fill.get("qty"), "fill quantity", positive=True)
+            price = financial_decimal(fill.get("price"), "fill price", positive=True)
+            financial_decimal(qty * price, "fill notional", positive=True)
+            fill_qty += qty
+            if "commission" in fill:
+                financial_decimal(fill["commission"], "fill commission")
+        if raw["fills"] and ("executedQty" not in values or fill_qty != values["executedQty"]):
+            raise ValueError("fill quantities do not match executed quantity")
 
 
 def _extract_avg_fill_price(raw: dict[str, Any]) -> Optional[Decimal]:
@@ -132,13 +180,99 @@ class BinanceUSClient:
 
     async def _api_call(self, operation: str, func, *args, **kwargs):
         started = asyncio.get_running_loop().time()
+        guards = position_guards.get() or {}
+        symbol = kwargs.get("symbol")
+        guard = (
+            guards.get(symbol.upper())
+            if operation in _ORDER_OUTCOME_OPERATIONS and isinstance(symbol, str) and symbol
+            else None
+        )
+        client_order_id = kwargs.get("newClientOrderId") or kwargs.get("origClientOrderId")
+        if guard is None and (
+            operation in {"place_stop_loss", "cancel_order"}
+            or (operation == "place_order" and kwargs.get("side") == OrderSide.SELL.value)
+        ):
+            raise RuntimeError("live SELL and protective-stop operations require a position guard")
+        # A BUY whose request has completed (raised or returned an unusable
+        # response) leaves no exchange call in flight. Its outcome is recorded as
+        # an unresolved intent with an order_outcome_unknown halt by the caller,
+        # which blocks further BUYs; quarantining the shared position guard would
+        # also stop the already-held position's protective exits. A cancelled BUY
+        # (worker possibly still in flight) is still quarantined below.
+        completed_buy = operation == "place_order" and kwargs.get("side") == OrderSide.BUY.value
+
+        def validate_result(result):
+            if operation == "place_stop_loss" and (
+                not isinstance(result, dict)
+                or result.get("status") != "NEW"
+                or result.get("orderId") is None
+                or result.get("symbol") != symbol
+                or result.get("clientOrderId") != client_order_id
+            ):
+                if guard is not None:
+                    guard.quarantine("protective stop placement response is ambiguous", client_order_id)
+                raise RuntimeError("protective stop placement response is ambiguous")
+            if operation in {"place_order", "place_stop_loss", "cancel_order", "order_confirmation"}:
+                try:
+                    _validate_order_financial_response(result)
+                    if operation == "place_order" and "executedQty" in result:
+                        if financial_decimal(result["executedQty"], "executed quantity") > financial_decimal(
+                            kwargs.get("quantity"), "requested quantity", positive=True
+                        ):
+                            raise ValueError("execution exceeds requested quantity")
+                except ValueError as exc:
+                    if guard is not None and not completed_buy:
+                        guard.quarantine("invalid exchange order response", client_order_id)
+                    raise InvalidOrderResponse("invalid exchange order financial response") from exc
+            return result
+
+        if guard is None:
+            try:
+                result = await asyncio.to_thread(func, *args, **kwargs)
+            except Exception as exc:
+                exchange_telemetry.record(operation, asyncio.get_running_loop().time() - started, exc)
+                raise
+            exchange_telemetry.record(operation, asyncio.get_running_loop().time() - started)
+            return validate_result(result)
+        guard.begin(operation, client_order_id)
+        worker_token = object()
+        with _inflight_guarded_calls_lock:
+            _inflight_guarded_calls.add(worker_token)
+
+        def run_worker():
+            try:
+                return func(*args, **kwargs)
+            finally:
+                with _inflight_guarded_calls_lock:
+                    _inflight_guarded_calls.discard(worker_token)
+
+        task = asyncio.create_task(asyncio.to_thread(run_worker))
+        _guarded_tasks.add(task)
+
+        def finished(completed: asyncio.Task) -> None:
+            _guarded_tasks.discard(completed)
+            if not completed.cancelled():
+                error = completed.exception()
+                if error is not None:
+                    log.warning("exchange worker %s completed with %s", operation, type(error).__name__)
+
+        task.add_done_callback(finished)
         try:
-            result = await asyncio.to_thread(func, *args, **kwargs)
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            guard.quarantine(f"exchange {operation} cancelled", client_order_id)
+            raise
         except Exception as exc:
+            absent = operation == "order_confirmation" and (
+                "-2013" in str(exc)
+                or re.search(r"order\s+does\s+not\s+exist", str(exc), re.IGNORECASE)
+            )
+            if not absent and not completed_buy:
+                guard.quarantine(f"exchange {operation} failed: {type(exc).__name__}", client_order_id)
             exchange_telemetry.record(operation, asyncio.get_running_loop().time() - started, exc)
             raise
         exchange_telemetry.record(operation, asyncio.get_running_loop().time() - started)
-        return result
+        return validate_result(result)
 
     @staticmethod
     def order_from_raw(
@@ -151,6 +285,7 @@ class BinanceUSClient:
         raw: dict[str, Any],
     ) -> Order:
         """Reconstruct a domain Order from Binance raw payload."""
+        _validate_order_financial_response(raw)
         submitted_at: Optional[datetime] = None
         try:
             transact_ms = raw.get("transactTime")
@@ -232,7 +367,9 @@ class BinanceUSClient:
 
     async def ticker_price(self, symbol: str) -> Decimal:
         data = await self._api_call("ticker_price", self._spot.ticker_price, symbol)
-        return Decimal(str(data["price"]))
+        if not isinstance(data, dict):
+            raise ValueError(f"invalid ticker response for {symbol}")
+        return financial_decimal(data.get("price"), f"{symbol} price", positive=True)
 
     async def order_book(self, symbol: str, limit: int = 10) -> dict[str, Any]:
         """Fetch the L2 order book (top `limit` levels each side).
@@ -304,6 +441,10 @@ class BinanceUSClient:
             )
             return order.model_copy(update={"status": OrderStatus.DRY_RUN})
 
+        quantity = financial_decimal(quantity, "order quantity", positive=True)
+        if price is not None:
+            price = financial_decimal(price, "order price", positive=True)
+            financial_decimal(quantity * price, "order notional", positive=True)
         # This is the last exchange-boundary protection for all callers,
         # including one-off scripts and any future API path that bypasses the
         # autopilot. SELLs remain available for risk exits and liquidation.
@@ -374,6 +515,9 @@ class BinanceUSClient:
                 symbol, quantity, stop_price, coid,
             )
             return order.model_copy(update={"status": OrderStatus.DRY_RUN})
+        quantity = financial_decimal(quantity, "stop quantity", positive=True)
+        stop_price = financial_decimal(stop_price, "stop price", positive=True)
+        financial_decimal(quantity * stop_price, "stop notional", positive=True)
         params: dict[str, Any] = {
             "symbol": symbol,
             "side": side.value,
@@ -381,6 +525,7 @@ class BinanceUSClient:
             "quantity": str(quantity),
             "stopPrice": str(stop_price),
             "newClientOrderId": coid,
+            "newOrderRespType": "RESULT",
         }
         log.info(
             "Submitting STOP_LOSS coid=%s symbol=%s qty=%s stop=%s",
@@ -415,68 +560,14 @@ class BinanceUSClient:
         raw = await self._api_call(
             "my_trades", self._spot.my_trades, symbol=symbol, orderId=order_id,
         )
-        return raw if isinstance(raw, list) else []
+        if not isinstance(raw, list):
+            raise ValueError("invalid exchange trade list")
+        return raw
 
     # ── Liquidation ──────────────────────────────────────────────────────
     async def liquidate_all(self, quote: str = "USDT") -> list[Order]:
-        """Market-sell every non-quote balance into `quote`.
-
-        Used by the Autopilot Stop button. Honors `dry_run` — if dry_run is on,
-        this is a no-op that just logs what *would* happen. The user has to
-        turn dry_run off explicitly to actually liquidate live.
-        """
-        account = await asyncio.to_thread(self._spot.account)
-        results: list[Order] = []
-        for bal in account.get("balances", []):
-            asset = bal["asset"]
-            free = Decimal(bal["free"])
-            if asset == quote or free <= 0:
-                continue
-            symbol = f"{asset}{quote}"
-            coid = _new_client_order_id("liq")
-            if self._simulation:
-                log.warning(
-                    "[DRY-RUN] liquidate %s qty=%s coid=%s",
-                    symbol, free, coid,
-                )
-                results.append(
-                    Order(
-                        symbol=symbol,
-                        side=OrderSide.SELL,
-                        type=OrderType.MARKET,
-                        quantity=free,
-                        client_order_id=coid,
-                        status=OrderStatus.DRY_RUN,
-                        submitted_at=datetime.now(timezone.utc),
-                    )
-                )
-                continue
-            params = {
-                "symbol": symbol,
-                "side": OrderSide.SELL.value,
-                "type": OrderType.MARKET.value,
-                "quantity": str(free),
-                "newClientOrderId": coid,
-            }
-            try:
-                raw = await asyncio.to_thread(self._spot.new_order, **params)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("liquidate %s failed: %s", symbol, exc)
-                continue
-            results.append(
-                Order(
-                    symbol=symbol,
-                    side=OrderSide.SELL,
-                    type=OrderType.MARKET,
-                    quantity=free,
-                    client_order_id=coid,
-                    status=OrderStatus(raw.get("status", "NEW")),
-                    exchange_order_id=str(raw.get("orderId")),
-                    submitted_at=datetime.now(timezone.utc),
-                    filled_quantity=Decimal(str(raw.get("executedQty", "0"))),
-                    avg_fill_price=_extract_avg_fill_price(raw),
-                    raw=raw,
-                )
-            )
-            log.warning("liquidated %s qty=%s coid=%s", symbol, free, coid)
-        return results
+        del quote
+        raise RuntimeError(
+            "arbitrary-balance liquidation is disabled; use the confirmed "
+            "managed-position liquidation workflow"
+        )

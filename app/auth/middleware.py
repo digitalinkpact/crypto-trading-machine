@@ -4,10 +4,13 @@ Rules:
 - /healthz and /health are always public.
 - All /auth/* pages are public (login, signup-while-open, verify, forgot, reset).
 - /static/* (if ever added) is public.
-- IPs in `auth_ip_allowlist` skip the wall entirely.
+- No IP address bypasses the wall: every non-public request needs a valid
+  session (the former AUTH_IP_ALLOWLIST bypass was removed — it could be
+  spoofed via X-Forwarded-For and allowed cross-site form submissions).
 - Everything else requires a valid session cookie. HTML requests get a 303
   redirect to /auth/login; API/JSON requests get a 401.
 - When `force_https` is on, plain-HTTP requests are bounced to https://.
+  X-Forwarded-Proto is honoured only from AUTH_TRUSTED_PROXIES peers.
 """
 from __future__ import annotations
 
@@ -18,7 +21,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.config import get_settings
 
-from .service import client_ip, current_user, ip_is_allowlisted
+from .service import current_user, request_scheme
 
 _PUBLIC_PREFIXES = ("/auth/", "/static/")
 _PUBLIC_EXACT = {"/healthz", "/health", "/favicon.ico"}
@@ -43,16 +46,12 @@ async def auth_guard(
 
     # HTTPS enforcement (assumes a reverse proxy terminates TLS).
     if s.force_https:
-        proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-        if proto != "https":
+        if request_scheme(request) != "https":
             target = request.url.replace(scheme="https")
             return RedirectResponse(url=str(target), status_code=308)
 
     path = request.url.path
     if _is_public(path):
-        return await call_next(request)
-
-    if ip_is_allowlisted(client_ip(request)):
         return await call_next(request)
 
     if current_user(request) is not None:

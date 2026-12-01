@@ -26,10 +26,11 @@ Stages written to fill_reconciliation.stage:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, Optional
 
 from app.logging_setup import get_logger
+from app.financial import financial_decimal
 from app.storage import storage
 
 log = get_logger(__name__)
@@ -49,10 +50,7 @@ QTY_TOLERANCE = Decimal("1e-8")
 
 
 def _dec(value: Any) -> Decimal:
-    try:
-        return Decimal(str(value if value not in (None, "") else "0"))
-    except (InvalidOperation, ValueError):
-        return Decimal("0")
+    return financial_decimal(value, "fill reconciliation value")
 
 
 def _parse_ts(value: Any) -> Optional[datetime]:
@@ -69,25 +67,38 @@ def summarize_trades(trades: list[dict], order_id: Any) -> dict:
     Duplicate records (same trade id, e.g. a retried or paginated response)
     are counted once; records for a different orderId are ignored.
     """
-    seen: set = set()
+    seen: dict = {}
     qty = Decimal("0")
     quote = Decimal("0")
     commission: dict[str, Decimal] = {}
-    for trade in trades or []:
+    if not isinstance(trades, list):
+        raise ValueError("invalid exchange trade list")
+    for trade in trades:
         if not isinstance(trade, dict):
-            continue
+            raise ValueError("invalid exchange trade")
         if trade.get("orderId") is not None and str(trade.get("orderId")) != str(order_id):
             continue
         trade_id = trade.get("id")
         key = trade_id if trade_id is not None else (trade.get("time"), trade.get("qty"), trade.get("price"))
         if key in seen:
+            if seen[key] != trade:
+                raise ValueError("conflicting duplicate exchange trade")
             continue
-        seen.add(key)
-        trade_qty = _dec(trade.get("qty"))
+        seen[key] = trade
+        trade_qty = financial_decimal(trade.get("qty"), "trade quantity", positive=True)
+        price = financial_decimal(trade.get("price"), "trade price", positive=True)
+        financial_decimal(trade_qty * price, "trade notional", positive=True)
         qty += trade_qty
-        quote += _dec(trade.get("quoteQty")) or trade_qty * _dec(trade.get("price"))
+        trade_quote = (
+            financial_decimal(trade["quoteQty"], "trade quote", positive=True)
+            if "quoteQty" in trade else financial_decimal(trade_qty * price, "trade quote", positive=True)
+        )
+        quote += trade_quote
         asset = str(trade.get("commissionAsset") or "?")
         commission[asset] = commission.get(asset, Decimal("0")) + _dec(trade.get("commission"))
+        financial_decimal(qty, "total trade quantity", positive=True)
+        financial_decimal(quote, "total trade quote", positive=True)
+        financial_decimal(commission[asset], "total trade commission")
     return {"count": len(seen), "qty": qty, "quote": quote,
             "commission": {asset: str(amount) for asset, amount in commission.items()}}
 
@@ -118,7 +129,16 @@ async def reconcile_order(candidate: dict, client, *, now: Optional[datetime] = 
     mode = candidate["mode"]
     symbol = candidate["symbol"]
     local = storage.order_by_client_id(mode, coid)
-    local_qty = _dec(local.get("filled_qty") if local.get("filled_qty") is not None else local.get("qty")) if local else None
+    try:
+        local_qty = _dec(local.get("filled_qty") if local.get("filled_qty") is not None else local.get("qty")) if local else None
+    except ValueError:
+        row = {
+            "client_order_id": coid, "mode": mode, "symbol": symbol, "side": candidate.get("side"),
+            "stage": "UNVERIFIED", "discrepancy": "invalid_local_fill_quantity",
+            "detail": {"reason": "invalid local fill quantity"},
+        }
+        storage.upsert_fill_reconciliation(row)
+        return row
     row: dict[str, Any] = {
         "client_order_id": coid, "mode": mode, "symbol": symbol, "side": candidate.get("side"),
         "local_qty": str(local_qty) if local_qty is not None else None,
@@ -151,7 +171,21 @@ async def reconcile_order(candidate: dict, client, *, now: Optional[datetime] = 
 
     status = str(raw.get("status") or "").upper()
     order_id = raw.get("orderId")
-    executed = _dec(raw.get("executedQty"))
+    try:
+        executed = _dec(raw.get("executedQty"))
+        if status in {"FILLED", "PARTIALLY_FILLED"} and executed == 0:
+            raise ValueError("filled order has no execution")
+        if status == "REJECTED" and executed != 0:
+            raise ValueError("rejected order has an execution")
+        if executed > 0 and order_id is None:
+            raise ValueError("executed order has no exchange identifier")
+        if "origQty" in raw and executed > _dec(raw["origQty"]):
+            raise ValueError("execution exceeds original quantity")
+    except ValueError:
+        row.update(stage="UNVERIFIED", discrepancy="invalid_exchange_execution",
+                   detail={**row["detail"], "reason": "invalid exchange execution quantity"})
+        storage.upsert_fill_reconciliation(row)
+        return row
     row.update(exchange_order_id=str(order_id) if order_id is not None else None,
                exchange_status=status, executed_qty=str(executed))
 
@@ -159,10 +193,21 @@ async def reconcile_order(candidate: dict, client, *, now: Optional[datetime] = 
     if executed > 0:
         try:
             trades = await client.my_trades(symbol, order_id)
+        except ValueError:
+            row.update(stage="UNVERIFIED", discrepancy="invalid_exchange_trades",
+                       detail={**row["detail"], "reason": "invalid exchange trade response"})
+            storage.upsert_fill_reconciliation(row)
+            return row
         except Exception as exc:  # noqa: BLE001 - network failure must not be read as "no fill"
             trades, trades_ok = [], False
             row["detail"] = {**row["detail"], "trades_error": type(exc).__name__}
-        summary = summarize_trades(trades, order_id)
+        try:
+            summary = summarize_trades(trades, order_id)
+        except ValueError:
+            row.update(stage="UNVERIFIED", discrepancy="invalid_exchange_trades",
+                       detail={**row["detail"], "reason": "invalid exchange trade values"})
+            storage.upsert_fill_reconciliation(row)
+            return row
         row.update(trade_qty=str(summary["qty"]), trade_quote_qty=str(summary["quote"]),
                    trade_count=summary["count"], commission=summary["commission"])
         trades_ok = trades_ok and abs(summary["qty"] - executed) <= QTY_TOLERANCE
@@ -225,6 +270,12 @@ async def reconcile_fills(
         except Exception as exc:  # noqa: BLE001 - one bad order must not hide the rest
             log.error("fill reconciliation failed for coid=%s: %s", candidate.get("client_order_id"), exc)
             stages["ERROR"] = stages.get("ERROR", 0) + 1
+            discrepancies.append({
+                "client_order_id": candidate.get("client_order_id"),
+                "symbol": candidate.get("symbol"),
+                "side": candidate.get("side"),
+                "discrepancy": f"reconciliation_error:{type(exc).__name__}",
+            })
             continue
         stages[result["stage"]] = stages.get(result["stage"], 0) + 1
         if result.get("discrepancy"):

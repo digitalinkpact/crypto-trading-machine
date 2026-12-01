@@ -12,7 +12,7 @@ from app.exchange.symbol_source import get_symbols
 from app.logging_setup import get_logger
 from app.regime import RegimeClassifier
 from app.regime.btc_regime import compute_btc_regime_score
-from app.signals import Signal, SignalAggregator
+from app.signals import EntryStatus, Signal, SignalAggregator
 from app.storage import storage
 from app.exchange.telemetry import exchange_telemetry
 from app.ta import add_indicators
@@ -171,15 +171,24 @@ async def run_all_agents(use_llm: bool = False) -> dict[str, Signal]:
             if execution is not None:
                 execution["pairs_evaluated"] += 1
                 execution["decisions"][decision.action.value] += 1
+            entry_status = getattr(
+                decision, "entry_status", EntryStatus.NOT_VALIDATED
+            )
+            audit_action = (
+                EntryStatus.BUY_SETUP.value
+                if entry_status == EntryStatus.BUY_SETUP
+                else decision.action.value
+            )
             runner_pass = (
                 decision.action.value == "SELL"
                 or (
                     decision.action.value == "BUY"
+                    and entry_status == EntryStatus.BUY_CONFIRMED
                     and decision.score >= score_threshold
                 )
             )
             reason = "; ".join(decision.reasons) if decision.reasons else "score_pass"
-            scan_actions[decision.action.value] += 1
+            scan_actions[audit_action] += 1
             scan_reasons.update(set(r.split(":", 1)[0] for r in decision.reasons))
             highest_score = max(highest_score, decision.score)
             checks = decision.indicators.get("entry_checks")
@@ -195,15 +204,17 @@ async def run_all_agents(use_llm: bool = False) -> dict[str, Signal]:
                 mode=mode,
                 symbol=symbol,
                 timeframe=Timeframe.D1.value,
-                action=decision.action.value,
+                action=audit_action,
                 score=decision.score,
                 executed=False,
                 reason=reason,
                 indicators=decision.indicators,
                 filters={
                     "audit_version": 2,
+                    "entry_status": getattr(entry_status, "value", str(entry_status)),
                     "score_threshold": score_threshold,
                     "strategy_buy": decision.action.value == "BUY",
+                    "entry_confirmed": entry_status == EntryStatus.BUY_CONFIRMED,
                     "score_pass": decision.score >= score_threshold,
                     "runner_pass": runner_pass,
                     "submitted": False,
@@ -218,6 +229,7 @@ async def run_all_agents(use_llm: bool = False) -> dict[str, Signal]:
                         timeframe=Timeframe.D1,
                         action=decision.action,
                         confidence=max(0.0, min(1.0, decision.score / 100.0)),
+                        entry_status=entry_status,
                         quality_score=decision.score,
                         rationale=reason,
                         contributing_agents=("profitstream_strategy",),
@@ -234,8 +246,11 @@ async def run_all_agents(use_llm: bool = False) -> dict[str, Signal]:
         breadth_expected = sum(symbol != "BTCUSDT" for symbol in symbols)
         breadth_fraction = breadth_above / breadth_usable if breadth_usable else 0.0
         qualified_buy_candidates = sum(
-            signal.action.value == "BUY" for signal in raw_signals
+            signal.action.value == "BUY"
+            and signal.entry_status == EntryStatus.BUY_CONFIRMED
+            for signal in raw_signals
         )
+        pending_buy_setups = scan_actions[EntryStatus.BUY_SETUP.value]
         breadth_allowed = not getattr(settings, "breadth_gate_enabled", False) or (
             breadth_usable == breadth_expected
             and breadth_usable >= getattr(settings, "breadth_min_symbols", 15)
@@ -250,6 +265,7 @@ async def run_all_agents(use_llm: bool = False) -> dict[str, Signal]:
             "highest_score": highest_score,
             "score_threshold": score_threshold,
             "qualified_buy_candidates": qualified_buy_candidates,
+            "pending_buy_setups": pending_buy_setups,
             "candle_close_at": btc_1d.attrs.get("candle_close_at"),
             "usable_symbols": usable_symbols,
             "predicate_pass_counts": dict(scan_checks),

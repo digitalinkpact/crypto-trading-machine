@@ -3,6 +3,7 @@ All deterministic — FakeExchange, no network."""
 from __future__ import annotations
 
 import asyncio
+import os
 from decimal import Decimal
 
 import pytest
@@ -13,6 +14,7 @@ from app.trading.protective_stops import (
     backstop_price,
     stop_coid,
 )
+from app.storage.db import managed_position_lock_name
 from tests.fakes import FakeExchange
 
 
@@ -84,8 +86,8 @@ async def test_cancel_returns_canceled_then_absent_on_race():
     m = _mgr(fx)
     await m.place(m.plan("BTCUSDT", Decimal("0.01"), Decimal("100"), "t1"))
     assert await m.cancel("BTCUSDT", "t1") == "canceled"
-    # Second cancel: nothing resting -> 'absent' (the cancel-then-sell race).
-    assert await m.cancel("BTCUSDT", "t1") == "absent"
+    # The terminal order history verifies that cancellation completed.
+    assert await m.cancel("BTCUSDT", "t1") == "canceled"
 
 
 @pytest.mark.asyncio
@@ -95,7 +97,19 @@ async def test_cancel_absent_when_stop_already_fired():
     plan = m.plan("BTCUSDT", Decimal("0.01"), Decimal("100"), "t1")
     await m.place(plan)
     fx.trigger(plan.coid, Decimal("98"))  # stop fired before our cancel
-    assert await m.cancel("BTCUSDT", "t1") == "absent"
+    assert await m.cancel("BTCUSDT", "t1") == "filled"
+
+
+@pytest.mark.asyncio
+async def test_cancel_failure_with_order_still_open_is_not_verified():
+    fx = FakeExchange()
+    mgr = _mgr(fx)
+    plan = mgr.plan("BTCUSDT", Decimal("0.01"), Decimal("100"), "t1")
+    await mgr.place(plan)
+    fx.fail_cancel = True
+
+    assert await mgr.cancel("BTCUSDT", "t1") == "open"
+    assert plan.coid in fx.open
 
 
 @pytest.mark.asyncio
@@ -241,8 +255,19 @@ def _wire_risk_gates(monkeypatch, fake, *, position, exits, order_status="FILLED
     monkeypatch.setattr(ap_mod.storage, "get_position", lambda s, mode=None: position)
 
     async def _snap(*, mode):
-        return {"free_balances": {base: fake.free(base)},
-                "all_balances": {base: fake.free(base) + fake.locked(base)}}
+        total = fake.free(base) + fake.locked(base)
+        return {
+            "free_balances": {base: fake.free(base), "USDT": Decimal("0")},
+            "all_balances": {base: total, "USDT": Decimal("0")},
+            "usdt_cash": Decimal("0"),
+            "total_usdt": total,
+            "holdings": (
+                [{"asset": base, "qty": total, "price_usdt": Decimal("1"), "value_usdt": total}]
+                if total else []
+            ),
+            "can_trade": True,
+            "account_type": "SPOT",
+        }
 
     monkeypatch.setattr(ap_mod, "portfolio_snapshot", _snap)
     monkeypatch.setattr(Autopilot, "_price", lambda self, s: asyncio.sleep(0, result=Decimal("100")), raising=True)
@@ -286,6 +311,131 @@ async def test_i_resting_stop_not_stale_closed_and_ii_cancel_then_sell(monkeypat
     assert coid in fake.canceled                      # (ii) stop cancelled first
     assert len(sells) == 1 and sells[0][2] == Decimal("100")  # sold the freed full qty
     assert not any("stale" in (c.get("exit_reason") or "") for c in closes)  # (i) NOT stale-closed
+
+
+@pytest.mark.asyncio
+async def test_risk_exit_skips_position_owned_by_managed_liquidation(monkeypatch):
+    import app.trading.autopilot as ap_mod
+    from app.trading.risk import ExitDecision
+
+    fake = FakeExchange()
+    fake.seed_balance("ADA", 100)
+    position = {
+        "symbol": "ADAUSDT", "mode": "live", "qty": 100,
+        "entry_price": 1.0, "entry_ts": "t1",
+    }
+    ap, sells, _closes = _wire_risk_gates(
+        monkeypatch, fake, position=position,
+        exits=[ExitDecision("ADAUSDT", Decimal("100"), "stop_loss")],
+    )
+    lock_name = managed_position_lock_name("ADAUSDT")
+    owner = f"{os.getpid()}-liquidation"
+    assert ap_mod.storage.try_acquire_lock(lock_name, ttl_seconds=-1, owner=owner)
+    try:
+        outcome = await ap._run_risk_gates()
+    finally:
+        ap_mod.storage.release_lock(lock_name, owner=owner)
+
+    assert not sells
+    assert not outcome["success"]
+    assert any(
+        error.get("stage") == "managed_position_lock"
+        and error.get("type") == "LockBusy"
+        for error in outcome["errors"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_market_sell_is_blocked_while_protective_stop_is_open(monkeypatch):
+    from unittest.mock import AsyncMock
+    import app.trading.autopilot as ap_mod
+    from app.exchange import OrderSide
+    from app.trading.autopilot import Autopilot
+
+    fake = FakeExchange()
+    fake.seed_balance("ADA", 100)
+    manager = ProtectiveStopManager(fake, settings=_S())
+    position = {
+        "symbol": "ADAUSDT", "mode": "live", "qty": 100,
+        "entry_price": 1.0, "entry_ts": "t1",
+    }
+    await manager.place(manager.plan("ADAUSDT", Decimal("100"), Decimal("0.96"), "t1"))
+
+    ap = Autopilot()
+    ap.state.mode = "live"
+    monkeypatch.setattr(ap_mod, "get_settings", lambda: _S())
+    monkeypatch.setattr(ap_mod.storage, "get_position", lambda *_a, **_kw: position)
+    monkeypatch.setattr(ap_mod, "BinanceUSClient", lambda: fake)
+    monkeypatch.setattr(
+        Autopilot, "_protective_stop_manager", lambda _self: manager, raising=True
+    )
+    submit = AsyncMock()
+    monkeypatch.setattr(Autopilot, "_submit_locked", submit, raising=True)
+
+    result = await ap._submit(
+        "ADAUSDT", OrderSide.SELL, Decimal("100"), ["strategy:sell"]
+    )
+
+    assert result is None
+    submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_risk_exit_blocks_market_sell_when_stop_cancel_is_unverified(monkeypatch):
+    fake = FakeExchange()
+    fake.seed_balance("ADA", 100)
+    manager = ProtectiveStopManager(fake, settings=_S())
+    plan = manager.plan("ADAUSDT", Decimal("100"), Decimal("0.96"), "t1")
+    await manager.place(plan)
+    fake.fail_cancel = True
+    from app.trading.risk import ExitDecision
+    position = {
+        "symbol": "ADAUSDT", "mode": "live", "qty": 100,
+        "entry_price": 1.0, "entry_ts": "t1",
+    }
+    ap, sells, _closes = _wire_risk_gates(
+        monkeypatch, fake, position=position,
+        exits=[ExitDecision("ADAUSDT", Decimal("100"), "stop_loss")],
+    )
+
+    outcome = await ap._run_risk_gates()
+
+    assert not sells
+    assert any(
+        error.get("stage") == "protective_stop"
+        and error.get("type") == "StopCancelOpen"
+        for error in outcome["errors"]
+    )
+    assert plan.coid in fake.open
+
+
+@pytest.mark.asyncio
+async def test_risk_exit_blocks_market_sell_after_partial_stop_fill(monkeypatch):
+    fake = FakeExchange()
+    fake.seed_balance("ADA", 100)
+    manager = ProtectiveStopManager(fake, settings=_S())
+    plan = manager.plan("ADAUSDT", Decimal("100"), Decimal("0.96"), "t1")
+    await manager.place(plan)
+    fake.open[plan.coid]["status"] = "PARTIALLY_FILLED"
+    fake.open[plan.coid]["executedQty"] = "25"
+    from app.trading.risk import ExitDecision
+    position = {
+        "symbol": "ADAUSDT", "mode": "live", "qty": 100,
+        "entry_price": 1.0, "entry_ts": "t1",
+    }
+    ap, sells, _closes = _wire_risk_gates(
+        monkeypatch, fake, position=position,
+        exits=[ExitDecision("ADAUSDT", Decimal("100"), "stop_loss")],
+    )
+
+    outcome = await ap._run_risk_gates()
+
+    assert not sells
+    assert any(
+        error.get("stage") == "protective_stop"
+        and error.get("type") == "PartialOrAmbiguousStopFill"
+        for error in outcome["errors"]
+    )
 
 
 @pytest.mark.asyncio
@@ -414,6 +564,7 @@ async def test_vi_drift_check_passes_with_locked_balance(monkeypatch):
     import app.trading.reconcile as rec
     pos = {"symbol": "ADAUSDT", "mode": "live", "qty": 100, "entry_price": 1.0, "entry_ts": "t1"}
     monkeypatch.setattr(rec.storage, "all_positions", lambda: [pos])
+    monkeypatch.setattr(rec.storage, "get_position", lambda symbol, mode: pos if symbol == "ADAUSDT" else None)
 
     async def _snap(*, mode):
         # all_balances is free+locked (total); the 100 ADA are locked in a stop.
@@ -463,11 +614,11 @@ async def test_viii_place_failure_halts_but_exits_still_run(monkeypatch):
 
     # Exits still run even with the halt: a stop_loss on a plain (no-stop) holding sells.
     fake2 = FakeExchange()
-    fake2.seed_balance("ADA", 100)
+    fake2.seed_balance("ETH", 100)
     from app.trading.risk import ExitDecision
-    pos = {"symbol": "ADAUSDT", "mode": "live", "qty": 100, "entry_price": 1.0, "entry_ts": "t2"}
+    pos = {"symbol": "ETHUSDT", "mode": "live", "qty": 100, "entry_price": 1.0, "entry_ts": "t2"}
     ap2, sells, closes = _wire_risk_gates(
-        monkeypatch, fake2, position=pos, exits=[ExitDecision("ADAUSDT", Decimal("100"), "stop_loss")])
+        monkeypatch, fake2, position=pos, exits=[ExitDecision("ETHUSDT", Decimal("100"), "stop_loss")])
     await ap2._run_risk_gates()
     assert len(sells) == 1                             # exits unaffected by the entry halt
 
@@ -509,7 +660,8 @@ async def test_detect_fill_uses_cumquote_not_zero_price_field():
     coid = stop_coid("pstop-", "ADAUSDT", "t1")
     fake.seed_fill(
         coid, "ADAUSDT", executed_qty="1.5", cum_quote="45000.0", order_id=7777,
-        trades=[{"orderId": 7777, "commission": "0.07", "commissionAsset": "USDT"}],
+        trades=[{"orderId": 7777, "qty": "1.5", "price": "30000",
+                 "commission": "0.07", "commissionAsset": "USDT"}],
     )
     fill = await _mgr(fake).detect_fill("ADAUSDT", "t1")
     assert fill is not None
@@ -545,8 +697,8 @@ async def test_detect_fill_mixed_commission_assets_fall_back_to_modeled():
     fake.seed_fill(
         coid, "ADAUSDT", executed_qty="2", cum_quote="60.0", order_id=7780,
         trades=[
-            {"orderId": 7780, "commission": "0.01", "commissionAsset": "USDT"},
-            {"orderId": 7780, "commission": "0.5", "commissionAsset": "BNB"},
+            {"orderId": 7780, "qty": "1", "price": "30", "commission": "0.01", "commissionAsset": "USDT"},
+            {"orderId": 7780, "qty": "1", "price": "30", "commission": "0.5", "commissionAsset": "BNB"},
         ],
     )
     fill = await _mgr(fake).detect_fill("ADAUSDT", "t1")
@@ -562,7 +714,10 @@ async def test_record_exit_never_closes_position_at_zero_price(monkeypatch):
     ap = Autopilot()
     ap.state.mode = "live"
     closes: list = []
-    monkeypatch.setattr(ap_mod.storage, "get_position", lambda _s, mode=None: {"entry_price": 1.0})
+    monkeypatch.setattr(
+        ap_mod.storage, "get_position",
+        lambda _s, mode=None: {"symbol": "ADAUSDT", "qty": 1, "entry_price": 1.0},
+    )
     monkeypatch.setattr(ap_mod.risk, "mfe_mae_pct", lambda _s, _e: (None, None))
     for fn in ("clear_hwm", "clear_tp1", "clear_tp2"):
         monkeypatch.setattr(ap_mod.risk, fn, lambda *_a, **_k: None)
@@ -599,7 +754,8 @@ async def test_detect_fill_uses_cumquote_not_zero_price_field():
     coid = stop_coid("pstop-", "ADAUSDT", "t1")
     fake.seed_fill(
         coid, "ADAUSDT", executed_qty="1.5", cum_quote="45000.0", order_id=7777,
-        trades=[{"orderId": 7777, "commission": "0.07", "commissionAsset": "USDT"}],
+        trades=[{"orderId": 7777, "qty": "1.5", "price": "30000",
+                 "commission": "0.07", "commissionAsset": "USDT"}],
     )
     fill = await _mgr(fake).detect_fill("ADAUSDT", "t1")
     assert fill is not None
@@ -635,8 +791,8 @@ async def test_detect_fill_mixed_commission_assets_fall_back_to_modeled():
     fake.seed_fill(
         coid, "ADAUSDT", executed_qty="2", cum_quote="60.0", order_id=7780,
         trades=[
-            {"orderId": 7780, "commission": "0.01", "commissionAsset": "USDT"},
-            {"orderId": 7780, "commission": "0.5", "commissionAsset": "BNB"},
+            {"orderId": 7780, "qty": "1", "price": "30", "commission": "0.01", "commissionAsset": "USDT"},
+            {"orderId": 7780, "qty": "1", "price": "30", "commission": "0.5", "commissionAsset": "BNB"},
         ],
     )
     fill = await _mgr(fake).detect_fill("ADAUSDT", "t1")
@@ -670,7 +826,10 @@ async def test_record_exit_closes_at_real_price_with_actual_fee(monkeypatch):
     ap = Autopilot()
     ap.state.mode = "live"
     closes: list = []
-    monkeypatch.setattr(ap_mod.storage, "get_position", lambda _s, mode=None: {"entry_price": 1.0})
+    monkeypatch.setattr(
+        ap_mod.storage, "get_position",
+        lambda _s, mode=None: {"symbol": "ADAUSDT", "qty": 1, "entry_price": 1.0},
+    )
     monkeypatch.setattr(ap_mod.risk, "mfe_mae_pct", lambda _s, _e: (None, None))
     for fn in ("clear_hwm", "clear_tp1", "clear_tp2"):
         monkeypatch.setattr(ap_mod.risk, fn, lambda *_a, **_k: None)

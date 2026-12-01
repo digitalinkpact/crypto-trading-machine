@@ -62,6 +62,8 @@ async def test_entry_strategy_switch_preserves_dip_variant_label(monkeypatch):
         },
         index=idx,
     )
+    eth_df["close"] = eth_df["close"].astype(float)
+    eth_df.iloc[-2, eth_df.columns.get_loc("close")] = 94.0
     btc_df = _frame(close=100000, rsi=55, bb_lower=95000, bb_mid=98000, ema50=99000, ema200=97000)
 
     async def _candles(self, symbol, interval, limit):
@@ -94,6 +96,8 @@ async def test_profitstream_buys_daily_dip_with_btc_risk_on(monkeypatch):
         ("ETHUSDT", "1d"): _frame(close=90, rsi=25, bb_lower=95, bb_mid=105, ema50=100, ema200=95),
         ("BTCUSDT", "1d"): _frame(close=100000, rsi=55, bb_lower=95000, bb_mid=98000, ema50=99000, ema200=97000),
     }
+    frames[("ETHUSDT", "1d")]["close"] = frames[("ETHUSDT", "1d")]["close"].astype(float)
+    frames[("ETHUSDT", "1d")].iloc[-2, frames[("ETHUSDT", "1d")].columns.get_loc("close")] = 89.0
 
     async def _candles(self, symbol: str, interval: str, limit: int):
         return frames[(symbol, interval)]
@@ -125,6 +129,8 @@ async def test_profitstream_btc_risk_off_is_hard_gate_by_default(monkeypatch):
         ("ETHUSDT", "1d"): _frame(close=90, rsi=25, bb_lower=95, bb_mid=105, ema50=100, ema200=95),
         ("BTCUSDT", "1d"): _frame(close=90000, rsi=55, bb_lower=85000, bb_mid=88000, ema50=87000, ema200=97000),
     }
+    frames[("ETHUSDT", "1d")]["close"] = frames[("ETHUSDT", "1d")]["close"].astype(float)
+    frames[("ETHUSDT", "1d")].iloc[-2, frames[("ETHUSDT", "1d")].columns.get_loc("close")] = 89.0
 
     async def _candles(self, symbol: str, interval: str, limit: int):
         return frames[(symbol, interval)]
@@ -170,6 +176,8 @@ async def test_profitstream_bull_regime_pending_golden_cross_scores_high(monkeyp
         },
         index=idx,
     )
+    eth_df["close"] = eth_df["close"].astype(float)
+    eth_df.iloc[-2, eth_df.columns.get_loc("close")] = 94.0
     # BTC: price>EMA50 and EMA50 rising -> bull score, but EMA50<EMA200 (golden
     # cross still forming, within the regime's 1% trend buffer -> trend vote 0).
     ema50_series = [99000.0] * 75 + [99100.0, 99200.0, 99300.0, 99400.0, 99500.0]
@@ -206,7 +214,45 @@ def _pullback_frame(*, close: float, rsi: float, ema20: float) -> pd.DataFrame:
         ema200=90, macd_hist=[0.1, 0.2],
     )
     df["vol_sma_20"] = 10.0
+    df["close"] = df["close"].astype(float)
+    df.iloc[-2, df.columns.get_loc("close")] = close - 0.1
     return df
+
+
+async def test_pullback_setup_without_closed_bar_confirmation_is_not_executable(monkeypatch):
+    strategy = ProfitStreamStrategy()
+    frame = _pullback_frame(close=101, rsi=50, ema20=100)
+    frame["close"] = frame["close"].astype(float)
+    frame.iloc[-2, frame.columns.get_loc("close")] = 101.0
+    _pullback_setup_env(monkeypatch, strategy, frame, 0.001)
+
+    pending = await strategy.analyze_symbol("ETHUSDT", mode="live")
+
+    assert pending.action == SignalAction.HOLD
+    assert pending.entry_status.value == "BUY_SETUP"
+    assert pending.indicators["entry_confirmation"]["passed"] is False
+    assert "entry_confirmation_missing:daily_close_not_above_previous_close" in pending.reasons
+
+    frame.iloc[-1, frame.columns.get_loc("close")] = 101.2
+    confirmed = await strategy.analyze_symbol("ETHUSDT", mode="live")
+    assert confirmed.action == SignalAction.BUY
+    assert confirmed.entry_status.value == "BUY_CONFIRMED"
+    assert confirmed.indicators["entry_confirmation"]["passed"] is True
+
+
+async def test_stale_market_data_cannot_produce_a_buy(monkeypatch):
+    strategy = ProfitStreamStrategy()
+
+    async def stale_candles(self, symbol, interval, limit):
+        raise ValueError(f"{symbol}: stale daily candles")
+
+    monkeypatch.setattr(ProfitStreamStrategy, "_candles", stale_candles)
+
+    decision = await strategy.analyze_symbol("BTCUSDT", mode="live")
+
+    assert decision.action is SignalAction.HOLD
+    assert decision.entry_status.value == "NOT_VALIDATED"
+    assert any(reason.startswith("data_unavailable:") for reason in decision.reasons)
 
 
 def _pullback_setup_env(monkeypatch, strategy, eth_df, spread):
@@ -532,6 +578,8 @@ async def test_profitstream_allows_modest_dip_within_extension_band(monkeypatch)
         ("ETHUSDT", "1d"): _frame(close=90, rsi=25, bb_lower=95, bb_mid=105, ema50=100, ema200=95, ema20=100),
         ("BTCUSDT", "1d"): _frame(close=100000, rsi=55, bb_lower=95000, bb_mid=98000, ema50=99000, ema200=97000),
     }
+    frames[("ETHUSDT", "1d")]["close"] = frames[("ETHUSDT", "1d")]["close"].astype(float)
+    frames[("ETHUSDT", "1d")].iloc[-2, frames[("ETHUSDT", "1d")].columns.get_loc("close")] = 89.0
 
     async def _candles(self, symbol: str, interval: str, limit: int):
         return frames[(symbol, interval)]

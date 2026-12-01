@@ -73,6 +73,38 @@ def _pending():
     return {i["client_order_id"] for i in fill_reconcile.storage.pending_order_intents("live")}
 
 
+@pytest.mark.parametrize("quantity", [None, "bad", "NaN", "Infinity", "-1"])
+async def test_invalid_exchange_execution_cannot_resolve_intent(halts, quantity):
+    _intent("ctm-invalid", status="UNKNOWN")
+    client = ReadOnlyExchange(orders={
+        "ctm-invalid": ("found", {"status": "CANCELED", "orderId": 10, "executedQty": quantity})
+    })
+    summary = await reconcile_fills(client=client)
+    assert "ctm-invalid" in _pending()
+    assert summary["discrepancies"]
+    assert fill_reconcile.storage.fill_reconciliation("ctm-invalid")["stage"] == "UNVERIFIED"
+    assert halts
+
+
+@pytest.mark.parametrize("field,value", [
+    ("qty", "NaN"), ("price", "0"), ("quoteQty", "Infinity"),
+    ("commission", "-1"),
+])
+async def test_invalid_trade_cannot_verify_fill(halts, field, value):
+    _intent("ctm-invalid-trade", status="UNKNOWN")
+    trade = _trade(1, 10, "1")
+    trade[field] = value
+    client = ReadOnlyExchange(
+        orders={"ctm-invalid-trade": ("found", {"status": "FILLED", "orderId": 10, "executedQty": "1"})},
+        trades={10: [trade]},
+    )
+    summary = await reconcile_fills(client=client)
+    assert "ctm-invalid-trade" in _pending()
+    assert summary["discrepancies"]
+    assert fill_reconcile.storage.fill_reconciliation("ctm-invalid-trade")["stage"] == "UNVERIFIED"
+    assert halts
+
+
 async def test_filled_order_verified_from_trades_with_duplicate_records(halts):
     _intent("ctm-1")
     _book_fill("ctm-1", "2")

@@ -28,13 +28,10 @@ cd /opt/crypto-trading-machine
 bash scripts/bootstrap_droplet.sh
 ```
 
-If the repo is already cloned:
-
-```bash
-cd /opt/crypto-trading-machine
-git pull --ff-only origin main
-bash scripts/bootstrap_droplet.sh
-```
+If the repo is already cloned, **do not** re-run `bootstrap_droplet.sh` (it now
+refuses on an existing installation). Updates follow the gated, human-approved
+[fast-forward runbook](DEPLOY_FASTFORWARD_RUNBOOK.md); never use the retired
+`scripts/deploy-now.sh`.
 
 ## 4. Configure environment
 
@@ -74,13 +71,11 @@ session. See docs/SECURITY_HARDENING.md.
 
 ## 8. Update an existing droplet
 
-```bash
-ssh root@YOUR_PUBLIC_IPV4
-cd /opt/crypto-trading-machine
-git pull --ff-only origin main
-bash scripts/bootstrap_droplet.sh        # reinstalls deps + unit, restarts crypto-bot
-bash scripts/verify_deploy.sh            # MUST pass before you trust the deploy
-```
+Follow [DEPLOY_FASTFORWARD_RUNBOOK.md](DEPLOY_FASTFORWARD_RUNBOOK.md): approval,
+coordinated operator stop, verified backup, migration rehearsal,
+`scripts/deploy_gate.py`, `git merge --ff-only`, controlled start, then
+`bash scripts/verify_deploy.sh <TARGET>` (MUST pass before you trust the
+deploy). Do not re-run `bootstrap_droplet.sh` or the retired `deploy-now.sh`.
 
 ## 9. Verify the droplet matches the repo
 

@@ -25,6 +25,12 @@ class SignalAction(str, Enum):
     HOLD = "HOLD"
 
 
+class EntryStatus(str, Enum):
+    NOT_VALIDATED = "NOT_VALIDATED"
+    BUY_SETUP = "BUY_SETUP"
+    BUY_CONFIRMED = "BUY_CONFIRMED"
+
+
 class Signal(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -33,6 +39,7 @@ class Signal(BaseModel):
     timeframe: Timeframe
     action: SignalAction
     confidence: float = Field(..., ge=0.0, le=1.0)
+    entry_status: EntryStatus = EntryStatus.NOT_VALIDATED
     rationale: str = ""
     contributing_agents: tuple[str, ...] = ()
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -114,6 +121,7 @@ class SignalAggregator:
         contribs: dict[str, dict[SignalAction, set[str]]] = defaultdict(
             lambda: {SignalAction.BUY: set(), SignalAction.SELL: set(), SignalAction.HOLD: set()}
         )
+        buy_entry_statuses: dict[str, list[EntryStatus]] = defaultdict(list)
         for s in signals:
             tf_w = _TF_WEIGHT.get(s.timeframe, 1.0)
             agent_w = _agent_weight(s.agent)
@@ -121,6 +129,8 @@ class SignalAggregator:
             w = tf_w * agent_w * adapt * s.confidence
             scores[s.symbol][s.action] += w
             contribs[s.symbol][s.action].add(s.agent)
+            if s.action == SignalAction.BUY:
+                buy_entry_statuses[s.symbol].append(s.entry_status)
             if s.rationale:
                 rationales[s.symbol].append(f"[{s.agent}/{s.timeframe.value}] {s.rationale}")
 
@@ -135,6 +145,16 @@ class SignalAggregator:
                 timeframe=Timeframe.D1,
                 action=action,
                 confidence=confidence,
+                entry_status=(
+                    EntryStatus.BUY_CONFIRMED
+                    if action == SignalAction.BUY
+                    and buy_entry_statuses[symbol]
+                    and all(
+                        status == EntryStatus.BUY_CONFIRMED
+                        for status in buy_entry_statuses[symbol]
+                    )
+                    else EntryStatus.NOT_VALIDATED
+                ),
                 rationale=" | ".join(rationales[symbol]),
                 contributing_agents=tuple(sorted(contribs[symbol][action])),
             )

@@ -6,7 +6,7 @@ import pytest
 import pandas as pd
 
 from app.config import Timeframe
-from app.signals import Signal, SignalAction
+from app.signals import EntryStatus, Signal, SignalAction
 
 
 def _build_profitstream_fallback_fixture(monkeypatch, *, use_legacy_agents: bool):
@@ -106,6 +106,51 @@ async def test_run_all_agents_falls_back_when_legacy_explicitly_enabled(monkeypa
 
     assert "BTCUSDT" in signals
     assert signals["BTCUSDT"].action is SignalAction.BUY
+    assert signals["BTCUSDT"].entry_status is EntryStatus.NOT_VALIDATED
+
+
+@pytest.mark.asyncio
+async def test_runner_records_setup_without_emitting_executable_buy(monkeypatch):
+    from app.agents import runner
+
+    rows = []
+    summary = {}
+
+    class _PendingProfitStream:
+        async def _candles(self, symbol, interval, limit):
+            return pd.DataFrame()
+
+        async def analyze_symbol(self, symbol, *, mode, btc_1d=None):
+            return SimpleNamespace(
+                action=SignalAction.HOLD,
+                entry_status=EntryStatus.BUY_SETUP,
+                score=90,
+                reasons=["entry_confirmation_missing"],
+                indicators={"entry_checks": {"close_confirmation": False}},
+            )
+
+    monkeypatch.setattr(runner, "get_symbols", _async_symbols(["BTCUSDT"]))
+    monkeypatch.setattr(runner, "ProfitStreamStrategy", _PendingProfitStream)
+    monkeypatch.setattr(runner, "storage", SimpleNamespace(
+        record_tick_audit=lambda **row: rows.append(row) or 1,
+        load_model_artifact=lambda name: None,
+        kv_set=lambda key, value: summary.update(value),
+    ))
+    monkeypatch.setattr(runner, "get_settings", lambda: SimpleNamespace(
+        profitstream_enabled=True,
+        profitstream_use_legacy_agents=False,
+        profitstream_score_threshold=80,
+        paper_trading=True,
+    ))
+
+    signals = await runner.run_all_agents(use_llm=False)
+
+    assert signals == {}
+    assert rows[0]["action"] == EntryStatus.BUY_SETUP.value
+    assert rows[0]["filters"]["entry_confirmed"] is False
+    assert rows[0]["filters"]["runner_pass"] is False
+    assert summary["pending_buy_setups"] == 1
+    assert summary["qualified_buy_candidates"] == 0
 
 
 @pytest.mark.asyncio

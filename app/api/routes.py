@@ -19,7 +19,7 @@ from app.credentials import (
 )
 from app.storage import storage
 from app.trading import audit_labels
-from app.trading.autopilot import autopilot
+from app.trading.autopilot import MANAGED_LIQUIDATION_CONFIRMATION, autopilot
 from app.trading.portfolio import portfolio_snapshot
 from app.exchange.ws_stream import live_prices
 from app.exchange.telemetry import exchange_telemetry
@@ -545,6 +545,7 @@ async def dashboard() -> str:
   <h2>Autopilot <span class='pill {pill_class}'>{pill_text}</span> {_mode_pill()}</h2>
   <div class='row'><span>Started</span><b>{started}</b></div>
   <div class='row'><span>Last tick</span><b>{last_tick}</b></div>
+  <div class='row'><span>Last action</span><b>{escape(st.last_action or 'Unavailable')}</b></div>
   <div class='row'><span>Trades executed (this run)</span><b>{st.trades_executed}</b></div>
   {last_err}
     <button id='run-one-tick' class='btn btn-mode' data-confirmation='{confirmation}' {stop_disabled}>&#8635; RUN ONE TICK</button>
@@ -553,8 +554,15 @@ async def dashboard() -> str:
     <button class='btn btn-start' {start_disabled}>&#9654;  Start auto-trading</button>
   </form>
   <form method='post' action='/autopilot/stop'
-        onsubmit="return confirm('Stop autopilot and SELL all holdings to USDT?');">
-    <button class='btn btn-stop' {stop_disabled}>&#9632;  Stop &amp; liquidate everything</button>
+        onsubmit="return confirm('Stop strategy ticks? Existing positions remain under risk management.');">
+    <button class='btn btn-stop' {stop_disabled}>&#9632;  Stop strategy ticks</button>
+  </form>
+  <p class='muted'>Liquidation is separate and only considers verified ProfitStream positions. Existing exchange orders or balance mismatches block a sale.</p>
+  <form method='post' action='/autopilot/liquidate-managed'>
+    <label for='liquidation-confirmation'>Type {MANAGED_LIQUIDATION_CONFIRMATION} to confirm</label>
+    <input id='liquidation-confirmation' name='confirmation' type='text'
+           autocomplete='off' required>
+    <button class='btn btn-stop'>&#9888;  Liquidate verified managed positions</button>
   </form>
 </div>
 {execution_panel}
@@ -583,9 +591,26 @@ async def dashboard() -> str:
 
 
 @router.get("/trades", response_class=HTMLResponse, include_in_schema=False)
-async def trades_page() -> str:
-    closed = storage.closed_trades(limit=50)
-    orders = storage.recent_orders(limit=50)
+async def trades_page(
+    limit: int = 50,
+    mode: str | None = None,
+    closed_before_id: int | None = None,
+    order_before_id: int | None = None,
+) -> str:
+    limit = max(1, min(limit, 1000))
+    if mode not in (None, "live", "paper"):
+        raise HTTPException(status_code=400, detail="mode must be live or paper")
+    if closed_before_id is not None and closed_before_id < 1:
+        raise HTTPException(status_code=400, detail="closed_before_id must be positive")
+    if order_before_id is not None and order_before_id < 1:
+        raise HTTPException(status_code=400, detail="order_before_id must be positive")
+    selected_mode = mode or get_settings().ledger_mode
+    closed = storage.closed_trades(limit=limit + 1, mode=selected_mode, before_id=closed_before_id)
+    orders = storage.recent_orders(limit=limit + 1, mode=selected_mode, before_id=order_before_id)
+    closed_has_more = len(closed) > limit
+    order_has_more = len(orders) > limit
+    closed = closed[:limit]
+    orders = orders[:limit]
 
     if closed:
         rows = "".join(
@@ -627,17 +652,97 @@ async def trades_page() -> str:
     else:
         orders_html = "<div class='muted'>No orders yet.</div>"
 
+    closed_next = closed[-1]["id"] if closed_has_more and closed else None
+    order_next = orders[-1]["id"] if order_has_more and orders else None
+    closed_pager = (
+        f"<a href='/trades?mode={selected_mode}&limit={limit}&closed_before_id={closed_next}'"
+        f">Older closed trades</a>"
+        if closed_next is not None else ""
+    )
+    order_pager = (
+        f"<a href='/trades?mode={selected_mode}&limit={limit}&order_before_id={order_next}'"
+        f">Older orders</a>"
+        if order_next is not None else ""
+    )
+
     body = f"""
 <div class='card'>
   <h2>Closed trades</h2>
   {closed_html}
+  <div class='muted'>{closed_pager}</div>
 </div>
 <div class='card'>
   <h2>Recent orders</h2>
   {orders_html}
+  <div class='muted'>{order_pager}</div>
 </div>
 """
     return _layout("Trades", body, active="trades")
+
+
+@router.get("/history/closed-trades")
+async def closed_trades_history(limit: int = 100, mode: str | None = None, before_id: int | None = None) -> dict:
+    if mode not in (None, "live", "paper"):
+        raise HTTPException(status_code=400, detail="mode must be live or paper")
+    selected_mode = mode or get_settings().ledger_mode
+    limit = max(1, min(limit, 1000))
+    if before_id is not None and before_id < 1:
+        raise HTTPException(status_code=400, detail="before_id must be positive")
+    rows = storage.closed_trades(limit=limit + 1, mode=selected_mode, before_id=before_id)
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_cursor = page[-1]["id"] if has_more and page else None
+    return {
+        "mode": selected_mode,
+        "count": storage.closed_trades_count(selected_mode),
+        "items": page,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    }
+
+
+@router.get("/history/orders")
+async def orders_history(limit: int = 100, mode: str | None = None, before_id: int | None = None) -> dict:
+    if mode not in (None, "live", "paper"):
+        raise HTTPException(status_code=400, detail="mode must be live or paper")
+    selected_mode = mode or get_settings().ledger_mode
+    limit = max(1, min(limit, 1000))
+    if before_id is not None and before_id < 1:
+        raise HTTPException(status_code=400, detail="before_id must be positive")
+    rows = storage.recent_orders(limit=limit + 1, mode=selected_mode, before_id=before_id)
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_cursor = page[-1]["id"] if has_more and page else None
+    return {
+        "mode": selected_mode,
+        "count": storage.orders_count(selected_mode),
+        "items": page,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    }
+
+
+@router.get("/history/reconciliation-states")
+async def reconciliation_states_history(mode: str | None = None) -> dict:
+    if mode not in (None, "live", "paper"):
+        raise HTTPException(status_code=400, detail="mode must be live or paper")
+    selected_mode = mode or get_settings().ledger_mode
+    return {
+        "mode": selected_mode,
+        "items": storage.reconciliation_states(selected_mode),
+    }
+
+
+@router.get("/history/tick-summary")
+async def tick_summary_history(
+    mode: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict:
+    if mode not in (None, "live", "paper"):
+        raise HTTPException(status_code=400, detail="mode must be live or paper")
+    selected_mode = mode or get_settings().ledger_mode
+    return storage.tick_summary(mode=selected_mode, since=since, until=until)
 
 
 @router.get("/settings", response_class=HTMLResponse, include_in_schema=False)
@@ -800,8 +905,13 @@ async def autopilot_tick(
 
 @router.post("/autopilot/stop", include_in_schema=False)
 async def autopilot_stop():
-    await autopilot.stop_and_liquidate()
+    await autopilot.stop()
     return RedirectResponse(url="/", status_code=303)
+
+
+@router.post("/autopilot/liquidate-managed", include_in_schema=False)
+async def autopilot_liquidate_managed(confirmation: str = Form(...)):
+    return await autopilot.liquidate_managed_positions(confirmation=confirmation)
 
 
 @router.post("/autopilot/drawdown-recovery", include_in_schema=False)

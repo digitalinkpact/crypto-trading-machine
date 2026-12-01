@@ -10,7 +10,10 @@ if [[ ${EUID} -ne 0 ]]; then
 fi
 
 SSH_PORT=${SSH_PORT:-22}
-ALLOW_APP_PORT=${ALLOW_APP_PORT:-8000}
+# The app port stays closed unless explicitly requested: serve the dashboard
+# through a TLS reverse proxy on this host (see docs/SECURITY_HARDENING.md).
+# The watchdog and health checks use 127.0.0.1:8000 and need no firewall rule.
+ALLOW_APP_PORT=${ALLOW_APP_PORT:-}
 
 echo "Installing hardening packages..."
 apt update
@@ -43,7 +46,10 @@ ufw --force reset
 ufw default deny incoming
 ufw default allow outgoing
 ufw allow "${SSH_PORT}/tcp"
-ufw allow "${ALLOW_APP_PORT}/tcp"
+if [[ -n "$ALLOW_APP_PORT" ]]; then
+  echo "WARNING: exposing app port ${ALLOW_APP_PORT} directly to the internet; prefer a TLS reverse proxy."
+  ufw allow "${ALLOW_APP_PORT}/tcp"
+fi
 ufw --force enable
 
 # Fail2ban default jail.

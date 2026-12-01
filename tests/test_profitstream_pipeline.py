@@ -50,7 +50,7 @@ async def test_daily_buy_flows_through_risk_to_paper_fill_and_linked_audit(monke
         async def klines(self, symbol, timeframe, limit=500):
             close = np.linspace(80, 150, DAILY_FETCH_BARS)
             if symbol == "AAAUSDT":
-                close[-6:-1] = [150, 148, 145, 140, 138]
+                close[-6:-1] = [150, 148, 145, 137, 138]
             return pd.DataFrame(
                 {
                     "open": close, "high": close + 1, "low": close * 0.9,
@@ -113,10 +113,16 @@ async def test_daily_buy_flows_through_risk_to_paper_fill_and_linked_audit(monke
     assert set(signals) == {"AAAUSDT"}
     signal = signals["AAAUSDT"]
     assert signal.quality_score == 100
+    assert signal.entry_status.value == "BUY_CONFIRMED"
     assert signal.timeframe.value == "1d"
     assert signal.decision_id is not None
     before = next(row for row in store.recent_tick_audit(20) if row["id"] == signal.decision_id)
     assert before["executed"] == 0
+    before_filters = json.loads(before["filters"])
+    before_indicators = json.loads(before["indicators"])
+    assert before_filters["entry_status"] == "BUY_CONFIRMED"
+    assert before_filters["entry_confirmed"] is True
+    assert before_indicators["entry_confirmation"]["passed"] is True
     ap = Autopilot()
     ap.state.mode = "paper"
     ap.state.running = True
