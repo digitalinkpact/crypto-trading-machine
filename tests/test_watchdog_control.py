@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+
+from scripts import operator_control_attestation as attestation
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -264,3 +269,178 @@ def test_stop_waits_for_existing_watchdog_recovery_then_suppresses_later_runs(co
     assert stop is not None and stop.returncode == 0
     assert _calls(control_env) == ["restart crypto-bot.service", "stop crypto-bot.service"]
     assert "OPERATOR_STOP" in _run(WATCHDOG, control_env).stdout
+
+
+def test_guard_serializes_actual_stop_and_skips_watchdog_recovery(
+    monkeypatch, control_env, tmp_path,
+):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    assert _run(CONTROL, control_env, "resume").returncode == 0
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    started, release = tmp_path / "guard-started", tmp_path / "guard-release"
+    command = [
+        sys.executable, "-c",
+        "import pathlib,sys,time; s=pathlib.Path(sys.argv[1]); r=pathlib.Path(sys.argv[2]);"
+        " s.touch();\nwhile not r.exists(): time.sleep(0.01)",
+        str(started), str(release),
+    ]
+    stop = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        guarded = pool.submit(attestation.guard, control, command)
+        try:
+            _wait_for(started)
+            stop = subprocess.Popen(
+                ["/bin/bash", str(CONTROL), "stop"], env=control_env, cwd=ROOT,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            result = _run(WATCHDOG, control_env)
+            assert "OPERATOR_STATE_UNAVAILABLE" in result.stdout
+            assert stop.poll() is None
+            assert control.read_text() == "allowed-v1\n"
+            assert _calls(control_env) == []
+        finally:
+            release.touch()
+            assert guarded.result(timeout=10) == 0
+            if stop is not None:
+                stop.communicate(timeout=10)
+    assert stop is not None and stop.returncode == 0
+    assert control.read_text() == "stopped-v1\n"
+    assert _calls(control_env) == ["stop crypto-bot.service"]
+    assert "OPERATOR_STOP" in _run(WATCHDOG, control_env).stdout
+
+
+def test_guarded_watchdog_control_cannot_take_the_same_lock(monkeypatch, control_env):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    control.write_text("allowed-v1\n")
+    command = [
+        "/bin/bash", "-c",
+        'source "$1"; WATCHDOG_CONTROL_STATE_FILE="$2"; '
+        'WATCHDOG_CONTROL_LOCK_FILE="${WATCHDOG_CONTROL_STATE_FILE}.lock"; watchdog_control_lock 0',
+        "probe", str(CONTROL), str(control),
+    ]
+
+    assert attestation.guard(control, command) != 0
+
+
+@pytest.mark.parametrize("operation", ["stop", "resume", "status"])
+def test_guarded_control_commands_fail_promptly_without_mutation(
+    monkeypatch, control_env, operation,
+):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    for key, value in control_env.items():
+        monkeypatch.setenv(key, value)
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    control.write_text("allowed-v1\n")
+
+    result = attestation.guard(control, ["timeout", "2", "/bin/bash", str(CONTROL), operation])
+
+    assert result != 124, "nested control command blocked on the guard's lock"
+    assert result != 0
+    assert control.read_text() == "allowed-v1\n"
+    assert _calls(control_env) == []
+
+
+def test_guarded_command_cannot_control_a_different_environment_path(monkeypatch, control_env, tmp_path):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    for key, value in control_env.items():
+        monkeypatch.setenv(key, value)
+    env_control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    env_control.write_text("allowed-v1\n")
+    guarded_control = tmp_path / "explicit-control"
+    guarded_control.write_text("allowed-v1\n")
+
+    result = attestation.guard(guarded_control, ["/bin/bash", str(CONTROL), "stop"])
+
+    assert result != 0
+    assert env_control.read_text() == "allowed-v1\n"
+    assert _calls(control_env) == []
+
+
+def test_guard_passes_its_absolute_control_path_to_command(monkeypatch, control_env, tmp_path):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    monkeypatch.setenv("WATCHDOG_CONTROL_STATE_FILE", control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    guarded_control = tmp_path / "explicit-control"
+    guarded_control.write_text("allowed-v1\n")
+    output = tmp_path / "inherited-path"
+
+    command = [
+        sys.executable, "-c",
+        "import os,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(os.environ['WATCHDOG_CONTROL_STATE_FILE'])",
+        str(output),
+    ]
+    assert attestation.guard(guarded_control, command) == 0
+    assert output.read_text() == str(guarded_control)
+
+
+@pytest.mark.parametrize("operation", ["issue", "guard"])
+def test_nested_attestation_commands_fail_promptly(monkeypatch, control_env, operation):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    for key, value in control_env.items():
+        monkeypatch.setenv(key, value)
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    control.write_text("allowed-v1\n")
+    nested = [sys.executable, "-m", "scripts.operator_control_attestation", operation]
+    if operation == "guard":
+        nested += ["--", "true"]
+
+    result = attestation.guard(control, ["timeout", "2", *nested])
+
+    assert result != 124
+    assert result != 0
+    assert control.read_text() == "allowed-v1\n"
+
+
+def test_guard_context_is_not_a_security_boundary(monkeypatch, control_env):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    for key, value in control_env.items():
+        monkeypatch.setenv(key, value)
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    control.write_text("allowed-v1\n")
+
+    result = attestation.guard(control, [
+        "env", "-u", "PROFITSTREAM_CONTROL_GUARD_ACTIVE",
+        "timeout", "1", "/bin/bash", str(CONTROL), "stop",
+    ])
+
+    assert result == 124
+    assert control.read_text() == "allowed-v1\n"
+    assert _calls(control_env) == []
+
+
+def test_attestation_lock_timeout_then_succeeds_after_release(monkeypatch, tmp_path):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    control = tmp_path / "control-state"
+    control.write_text("allowed-v1\n")
+    output = tmp_path / "att" / "state"
+    with open(f"{control}.lock", "ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(attestation.AttestationError, match="lock is busy"):
+            attestation.issue(control, output, lock_wait=0.1)
+        assert not output.exists()
+    assert attestation.issue(control, output, lock_wait=0.1) == "allowed"
+
+
+def test_watchdog_recovers_after_guard_releases_lock(monkeypatch, control_env, tmp_path):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    control.write_text("allowed-v1\n")
+    started, release = tmp_path / "started", tmp_path / "release"
+    command = [
+        sys.executable, "-c",
+        "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch();"
+        "\nwhile not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.01)",
+        str(started), str(release),
+    ]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        guarded = pool.submit(attestation.guard, control, command)
+        try:
+            _wait_for(started)
+            for _ in range(2):
+                assert "OPERATOR_STATE_UNAVAILABLE" in _run(WATCHDOG, control_env).stdout
+            assert _calls(control_env) == []
+        finally:
+            release.touch()
+            assert guarded.result(timeout=10) == 0
+    assert _run(WATCHDOG, control_env).returncode == 0
+    assert _calls(control_env) == ["restart crypto-bot.service"]

@@ -6,6 +6,10 @@ WATCHDOG_CONTROL_LOCK_FILE="${WATCHDOG_CONTROL_STATE_FILE}.lock"
 
 watchdog_control_lock() {
     local wait_seconds="$1"
+    if [[ -n "${PROFITSTREAM_CONTROL_GUARD_ACTIVE:-}" ]]; then
+        echo "watchdog control cannot be invoked from a guarded command" >&2
+        return 1
+    fi
     if [[ -L "$WATCHDOG_CONTROL_LOCK_FILE" ]] \
         || ! exec {WATCHDOG_CONTROL_FD}>>"$WATCHDOG_CONTROL_LOCK_FILE"; then
         echo "watchdog control lock is unavailable" >&2

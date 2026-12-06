@@ -64,7 +64,7 @@ def configure_logging() -> None:
     # trading log -- indistinguishable from real activity -- and risk two
     # processes rotating/writing the same file concurrently.
     running_under_pytest = "PYTEST_VERSION" in os.environ or "PYTEST_CURRENT_TEST" in os.environ
-    if not running_under_pytest:
+    if not running_under_pytest and not os.environ.get("PROFITSTREAM_NO_LOG_FILE"):
         try:
             _LOG_DIR.mkdir(parents=True, exist_ok=True)
             file_handler = RotatingFileHandler(

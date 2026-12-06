@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, nullcontext, contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +24,7 @@ from app.storage.db import (
     Storage,
     managed_position_lock_name,
 )
+from scripts import operator_control_attestation as attestation
 from scripts.check_live_buy_readiness import (
     BLOCKED,
     MANDATORY_CHECKS,
@@ -110,6 +114,7 @@ def db(tmp_path):
     store = Storage(path)
     _seed_clean(store)
     assert not Path(f"{path}-wal").exists()
+    _integrity_backup(tmp_path)
     return store, path
 
 
@@ -135,12 +140,30 @@ def _symbol_filters(**entries):
 
 
 _DEFAULT_FILTERS = object()
+_DEFAULT_INTEGRITY = object()
+
+
+def _integrity_backup(directory: Path, name: str = "integrity-backup.db", tables=None) -> Path:
+    """A standalone, healthy backup file (rollback-journal mode, no sidecars)."""
+    backup = directory / name
+    if backup.exists():
+        return backup
+    with closing(sqlite3.connect(backup)) as connection:
+        for table in tables if tables is not None else readiness._REQUIRED_TABLES:
+            connection.execute(f"CREATE TABLE {table}(id INTEGER)")
+        connection.execute("PRAGMA user_version=1")  # matches the live schema version
+        connection.commit()
+    return backup
 
 
 async def _report(path, *, settings=None, client=None, service_state="active",
                   control=("allowed", None), exchange=True, service_pid=None, probe=None,
-                  symbol_filters=_DEFAULT_FILTERS):
-    snapshot, error = read_only_state_snapshot(path)
+                  symbol_filters=_DEFAULT_FILTERS, integrity_db=_DEFAULT_INTEGRITY, live_wal=True):
+    if integrity_db is _DEFAULT_INTEGRITY:
+        integrity_db = _integrity_backup(path.parent)
+    # A running service holds the WAL open, giving the checker a consistent WAL snapshot.
+    with _live_wal(path) if live_wal else nullcontext():
+        snapshot, error = read_only_state_snapshot(path, integrity_db)
     if symbol_filters is _DEFAULT_FILTERS:
         symbol_filters = _symbol_filters(BTCUSDT=("0.00001", "0.00001", "10"))
     evidence = (
@@ -153,6 +176,7 @@ async def _report(path, *, settings=None, client=None, service_state="active",
         service_state=service_state,
         operator_control=control[0],
         operator_control_error=control[1],
+        **({"operator_control_source": control[2]} if len(control) > 2 else {}),
         exchange=evidence,
         service_pid=service_pid,
         process_probe=probe,
@@ -495,7 +519,7 @@ async def test_database_read_failures_are_unknown(tmp_path):
     garbage.write_bytes(b"this is not sqlite" * 100)
 
     for path in (missing, garbage):
-        report = await _report(path)
+        report = await _report(path, live_wal=False)
         assert _status(report)["database"] == UNKNOWN
         assert report.authorization == UNKNOWN
         assert BLOCKED not in _status(report).values()
@@ -508,7 +532,7 @@ async def test_wal_present_is_unknown_without_touching_files(db):
     wal.write_bytes(b"uncheckpointed")
     before = path.read_bytes()
 
-    report = await _report(path)
+    report = await _report(path, live_wal=False)
 
     assert _status(report)["database"] == UNKNOWN
     assert "WAL" in _detail(report, "database")
@@ -595,6 +619,627 @@ async def test_operator_control_file_states(tmp_path, db):
     assert missing[0] is None and "missing" in missing[1]
 
 
+def _deny_control_reads(monkeypatch, control: Path) -> None:
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        if self == control:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+@pytest.fixture
+def trusted_uid(monkeypatch):
+    """Tests cannot create root-owned files; treat the current user as the trusted authority."""
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.getuid())
+
+
+@pytest.fixture
+def unreadable_control(monkeypatch, tmp_path):
+    control = tmp_path / "control-state"
+    control.write_bytes(b"allowed-v1\n")
+    _deny_control_reads(monkeypatch, control)
+    return control
+
+
+def _write_attestation(directory: Path, state="allowed", age=0.0) -> Path:
+    directory.mkdir(exist_ok=True)
+    os.chmod(directory, 0o755)
+    path = directory / "operator-control.v1"
+    path.write_bytes(attestation.render(state, time.time() - age))
+    os.chmod(path, 0o644)
+    return path
+
+
+async def test_unreadable_control_without_attestation_is_unknown_with_full_error(
+    unreadable_control, tmp_path, db
+):
+    value, error, source = readiness.resolve_operator_control(unreadable_control, tmp_path / "none")
+    report = await _report(db[1], control=(value, error, source))
+
+    assert value is None and source == "none"
+    assert "PermissionError" in error and "Permission denied" in error
+    assert "no valid root attestation" in error
+    assert _status(report)["operator_control"] == UNKNOWN
+    assert report.authorization == UNKNOWN
+
+
+@pytest.mark.parametrize("state, expected", [("allowed", READY), ("stopped", BLOCKED)])
+async def test_valid_attestation_is_labelled_as_not_the_authoritative_file(
+    unreadable_control, trusted_uid, tmp_path, db, state, expected
+):
+    path = _write_attestation(tmp_path / "att", state, age=10)
+
+    value, error, source = readiness.resolve_operator_control(unreadable_control, path)
+    report = await _report(db[1], control=(value, error, source))
+
+    assert (value, error) == (state, None)
+    detail = _detail(report, "operator_control")
+    assert "root attestation issued" in detail and "not readable by this process" in detail
+    assert "authoritative" not in detail
+    assert _status(report)["operator_control"] == expected
+    assert report.authorization == expected
+
+
+async def test_readable_control_file_is_labelled_authoritative(tmp_path, db):
+    control = tmp_path / "control-state"
+    control.write_bytes(b"allowed-v1\n")
+
+    value, error, source = readiness.resolve_operator_control(control, None)
+    report = await _report(db[1], control=(value, error, source))
+
+    assert (value, error) == ("allowed", None)
+    assert "authoritative watchdog control file" in _detail(report, "operator_control")
+    assert report.authorization == READY
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing", "malformed_order", "malformed_state", "extra_line", "non_ascii", "stale",
+        "future", "not_root_owned", "group_writable", "dir_writable", "symlink", "oversized",
+    ],
+)
+async def test_missing_malformed_stale_or_untrusted_attestation_never_yields_ready(
+    monkeypatch, unreadable_control, trusted_uid, tmp_path, db, case
+):
+    now = time.time()
+    good = attestation.render("allowed", now)
+    data, mode, dir_mode = good, 0o644, 0o755
+    if case == "malformed_order":
+        data = b"state=allowed\nversion=1\nissued_at=%d\n" % now
+    elif case == "malformed_state":
+        data = good.replace(b"allowed", b"allow")
+    elif case == "extra_line":
+        data = good + b"extra=1\n"
+    elif case == "non_ascii":
+        data = good.replace(b"allowed", "allowéd".encode())
+    elif case == "stale":
+        data = attestation.render("allowed", now - 120)
+    elif case == "future":
+        data = attestation.render("allowed", now + 3600)
+    elif case == "group_writable":
+        mode = 0o664
+    elif case == "dir_writable":
+        dir_mode = 0o777
+    elif case == "oversized":
+        data = good + b"#" * 1000
+    directory = tmp_path / "att"
+    directory.mkdir()
+    os.chmod(directory, dir_mode)
+    path = directory / "operator-control.v1"
+    if case == "symlink":
+        real = tmp_path / "real"
+        real.write_bytes(good)
+        os.chmod(real, 0o644)
+        path.symlink_to(real)
+    elif case != "missing":
+        path.write_bytes(data)
+        os.chmod(path, mode)
+    if case == "not_root_owned":
+        monkeypatch.setattr(attestation, "TRUSTED_UID", os.getuid() + 1)
+
+    value, error, source = readiness.resolve_operator_control(unreadable_control, path, now=now)
+    report = await _report(db[1], control=(value, error, source))
+
+    assert value is None and "no valid root attestation" in error
+    assert _status(report)["operator_control"] == UNKNOWN
+    assert report.authorization == UNKNOWN
+
+
+@pytest.mark.parametrize("race", ["file_swap", "file_chmod", "directory_swap"])
+def test_attestation_rejects_changes_between_stat_and_open(monkeypatch, trusted_uid, tmp_path, race):
+    directory = tmp_path / "att"
+    path = _write_attestation(directory)
+    if race == "file_swap":
+        replacement = directory / "replacement"
+        replacement.write_bytes(attestation.render("allowed", time.time()))
+        replacement.chmod(0o644)
+    elif race == "directory_swap":
+        replacement = tmp_path / "replacement"
+        _write_attestation(replacement)
+
+    real_open = os.open
+    triggered = False
+
+    def raced_open(target, flags, *args, **kwargs):
+        nonlocal triggered
+        if not triggered and (
+            (race == "directory_swap" and target == directory)
+            or (race != "directory_swap" and target == path.name and "dir_fd" in kwargs)
+        ):
+            triggered = True
+            if race == "directory_swap":
+                directory.rename(tmp_path / "old-att")
+                replacement.rename(directory)
+            elif race == "file_swap":
+                os.replace(replacement, path)
+            else:
+                path.chmod(0o666)
+        return real_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(attestation.os, "open", raced_open)
+    value, error = attestation.verify(path)
+
+    assert triggered
+    assert value is None
+    assert "changed" in error or "writable" in error
+
+
+def test_attestation_rejects_symlink_substitution_after_stat(monkeypatch, trusted_uid, tmp_path):
+    path = _write_attestation(tmp_path / "att", "stopped")
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(attestation.render("allowed", time.time()))
+    real_open = os.open
+    triggered = False
+
+    def raced_open(target, flags, *args, **kwargs):
+        nonlocal triggered
+        if target == path.name and "dir_fd" in kwargs:
+            triggered = True
+            path.unlink()
+            path.symlink_to(replacement)
+        return real_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(attestation.os, "open", raced_open)
+    value, error = attestation.verify(path)
+
+    assert triggered and value is None and error
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_attestation_checks_opened_descriptor_ownership(monkeypatch, trusted_uid, tmp_path, kind):
+    path = _write_attestation(tmp_path / "att")
+    real_fstat = os.fstat
+
+    def untrusted_fstat(fd):
+        info = real_fstat(fd)
+        if (kind == "file" and stat.S_ISREG(info.st_mode)) or (
+            kind == "directory" and stat.S_ISDIR(info.st_mode)
+        ):
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=attestation.TRUSTED_UID + 1)
+        return info
+
+    monkeypatch.setattr(attestation.os, "fstat", untrusted_fstat)
+    value, error = attestation.verify(path)
+
+    assert value is None and "not owned by root" in error
+
+
+@pytest.mark.parametrize(
+    ("issued", "accepted"),
+    [(940, True), (939, False), (1005, True), (1006, False)],
+)
+def test_attestation_timestamp_boundaries(trusted_uid, tmp_path, issued, accepted):
+    path = _write_attestation(tmp_path / "att")
+    path.write_bytes(attestation.render("allowed", issued))
+
+    value, error = attestation.verify(path, now=1000)
+
+    assert (value is not None) is accepted
+    assert (error is None) is accepted
+
+
+def test_attestation_rejects_fifo_without_blocking(trusted_uid, tmp_path):
+    directory = tmp_path / "att"
+    directory.mkdir(mode=0o755)
+    path = directory / "operator-control.v1"
+    os.mkfifo(path)
+
+    value, error = attestation.verify(path)
+
+    assert value is None and "not a regular file" in error
+
+
+def test_attestation_reads_opened_inode_after_path_replacement(monkeypatch, trusted_uid, tmp_path):
+    path = _write_attestation(tmp_path / "att", "stopped")
+    replacement = path.with_name("replacement")
+    replacement.write_bytes(attestation.render("allowed", time.time()))
+    replacement.chmod(0o644)
+    real_read = os.read
+    triggered = False
+
+    def raced_read(fd, size):
+        nonlocal triggered
+        if not triggered:
+            triggered = True
+            os.replace(replacement, path)
+        return real_read(fd, size)
+
+    monkeypatch.setattr(attestation.os, "read", raced_read)
+    value, error = attestation.verify(path)
+
+    assert triggered
+    assert value is None or value[0] == "stopped"
+    assert value is not None or error
+
+
+@pytest.mark.parametrize(
+    ("control_bytes", "attested"),
+    [
+        (b"stopped-v1\n", "allowed"),
+        (b"allowed-v1\n", "stopped"),
+        (b"garbage\n", "allowed"),
+        ("pending", "allowed"),
+    ],
+)
+async def test_contradictory_or_invalid_control_file_beats_attestation(
+    trusted_uid, tmp_path, db, control_bytes, attested
+):
+    control = tmp_path / "control-state"
+    if control_bytes == "pending":
+        control.write_bytes(b"allowed-v1\n")
+        Path(f"{control}.pending").write_bytes(b"pending-v1\n")
+    else:
+        control.write_bytes(control_bytes)
+    path = _write_attestation(tmp_path / "att", attested)
+
+    value, error, source = readiness.resolve_operator_control(control, path)
+    report = await _report(db[1], control=(value, error, source))
+
+    if control_bytes == b"stopped-v1\n" or control_bytes == b"allowed-v1\n":
+        assert "root attestation says" in error
+    assert value is None
+    assert _status(report)["operator_control"] == UNKNOWN
+    assert report.authorization == UNKNOWN
+
+
+async def test_stale_attestation_is_ignored_when_control_file_is_readable(trusted_uid, tmp_path, db):
+    control = tmp_path / "control-state"
+    control.write_bytes(b"allowed-v1\n")
+    path = _write_attestation(tmp_path / "att", "stopped", age=3600)
+
+    value, error, source = readiness.resolve_operator_control(control, path)
+
+    assert (value, error, source) == ("allowed", None, "authoritative watchdog control file")
+
+
+def test_issue_writes_a_fresh_root_attestation_that_verifies(trusted_uid, tmp_path):
+    control = tmp_path / "control-state"
+    control.write_bytes(b"stopped-v1\n")
+    output = tmp_path / "run" / "operator-control.v1"
+
+    assert attestation.issue(control, output) == "stopped"
+
+    assert oct(output.stat().st_mode & 0o777) == "0o644"
+    assert not list(output.parent.glob("*.tmp"))
+    verified, error = attestation.verify(output)
+    assert error is None and verified[0] == "stopped"
+
+
+@pytest.mark.parametrize("case", ["pending", "symlink", "invalid", "missing", "not_root"])
+def test_issue_refuses_unless_control_state_is_valid_and_caller_is_root(
+    monkeypatch, trusted_uid, tmp_path, case
+):
+    control = tmp_path / "control-state"
+    control.write_bytes(b"allowed-v1\n")
+    output = tmp_path / "run" / "operator-control.v1"
+    if case == "pending":
+        Path(f"{control}.pending").write_bytes(b"x")
+    elif case == "symlink":
+        control.rename(tmp_path / "real")
+        control.symlink_to(tmp_path / "real")
+    elif case == "invalid":
+        control.write_bytes(b"allowed\n")
+    elif case == "missing":
+        control.unlink()
+    else:
+        monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid() + 1)
+
+    with pytest.raises(attestation.AttestationError):
+        attestation.issue(control, output)
+
+    assert not output.exists()
+
+
+async def test_live_database_is_never_integrity_scanned(monkeypatch, db):
+    _store, path = db
+    seen: list[tuple[str, str]] = []
+    connect = sqlite3.connect
+
+    def recording_connect(target, *args, **kwargs):
+        connection = connect(target, *args, **kwargs)
+        connection.set_trace_callback(lambda statement: seen.append((str(target), statement)))
+        return connection
+
+    monkeypatch.setattr(readiness.sqlite3, "connect", recording_connect)
+    without = await _report(path, integrity_db=None)
+    assert not any("quick_check" in statement for _target, statement in seen)
+    assert _status(without)["database"] == UNKNOWN
+    assert "integrity not verified" in _detail(without, "database")
+    assert without.authorization == UNKNOWN
+
+    backup = _integrity_backup(path.parent)
+    seen.clear()
+    with_backup = await _report(path, integrity_db=backup)
+    scans = [target for target, statement in seen if "quick_check" in statement]
+    assert scans and all(str(backup.name) in target for target in scans)
+    assert str(path) not in " ".join(scans)
+    assert with_backup.authorization == READY
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("live_itself", "is the live database"),
+        ("sidecar", "sidecar files"),
+        ("stale", "older than"),
+        ("missing_tables", "missing required tables"),
+        ("not_a_database", "file is not a database"),
+    ],
+)
+async def test_unusable_integrity_backup_is_unknown(db, case, expected):
+    _store, path = db
+    backup = _integrity_backup(path.parent)
+    if case == "live_itself":
+        backup = path
+    elif case == "sidecar":
+        Path(f"{backup}-wal").write_bytes(b"")
+    elif case == "stale":
+        old = time.time() - 48 * 3600
+        os.utime(backup, (old, old))
+    elif case == "missing_tables":
+        backup = _integrity_backup(path.parent, "partial.db", tables=["kv"])
+    else:
+        backup = path.parent / "garbage.db"
+        backup.write_bytes(b"not a database" * 1000)
+
+    report = await _report(path, integrity_db=backup)
+
+    assert _status(report)["database"] == UNKNOWN
+    assert expected in _detail(report, "database")
+    assert report.authorization != READY
+
+
+async def test_failed_quick_check_result_is_not_ready(monkeypatch, db):
+    monkeypatch.setattr(
+        readiness, "read_integrity_check",
+        lambda live, backup, version=None: (["row 7 missing from index x"], None, "b.db"),
+    )
+
+    report = await _report(db[1])
+
+    assert _status(report)["database"] == UNKNOWN
+    assert "row 7 missing from index x" in _detail(report, "database")
+    assert report.authorization != READY
+
+
+def test_snapshot_error_keeps_sqlite_message(monkeypatch, db):
+    def fail(_path):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(readiness, "_snapshot_connection", fail)
+
+    snapshot, error = read_only_state_snapshot(db[1])
+
+    assert snapshot is None
+    assert "DatabaseError" in error and "database disk image is malformed" in error
+
+
+def test_main_reports_integrity_and_uses_root_attestation(monkeypatch, capsys, tmp_path, trusted_uid):
+    store = Storage(tmp_path / "trading.db")
+    _seed_clean(store)
+    control = tmp_path / "control-state"
+    control.write_bytes(b"allowed-v1\n")
+    backup = _integrity_backup(tmp_path)
+    monkeypatch.setattr(readiness, "get_settings", lambda: _settings(data_cache_dir=tmp_path))
+    _deny_control_reads(monkeypatch, control)
+    base = ["--service-state", "active", "--watchdog-control-file", str(control)]
+    anchor = sqlite3.connect(tmp_path / "trading.db", isolation_level=None)  # service-like WAL holder
+    anchor.execute("SELECT count(*) FROM kv").fetchone()
+
+    assert main(base) == 2
+    output = capsys.readouterr().out
+    assert "[UNKNOWN] database: integrity not verified" in output
+    assert "[UNKNOWN] operator_control" in output and "PermissionError" in output
+
+    att = _write_attestation(tmp_path / "att", "allowed")
+    assert main([*base, "--integrity-db", str(backup), "--operator-control-attestation", str(att)]) == 2
+    output = capsys.readouterr().out
+    assert "[READY] database" in output and "[READY] operator_control" in output
+    assert output.startswith("LIVE BUY authorization readiness: UNKNOWN")  # exchange unverified
+    anchor.close()
+
+
+def test_documented_backup_output_passes_the_integrity_check(db):
+    from scripts.backup_trading_db import backup_database
+
+    backup = db[1].parent / "bk" / "trading.db"
+    backup_database(db[1], backup, timeout=5, max_seconds=30)
+
+    rows, error, source = readiness.read_integrity_check(db[1], backup, 1)
+
+    assert (rows, error) == (["ok"], None)
+    assert "trading.db" in source
+
+
+def test_backup_with_other_schema_version_is_rejected(tmp_path, db):
+    backup = _integrity_backup(tmp_path, "other.db")
+
+    rows, error, _ = readiness.read_integrity_check(db[1], backup, 7)
+
+    assert rows is None and "user_version" in error
+
+
+@pytest.mark.xfail(strict=True, reason="SQLite reopens a pathname rather than the validated descriptor")
+@pytest.mark.parametrize("redirect", ["directory", "symlink", "inode"])
+def test_backup_scan_does_not_open_a_substituted_live_database(monkeypatch, tmp_path, redirect):
+    backup_dir, live_dir = tmp_path / "backup", tmp_path / "live"
+    backup_dir.mkdir()
+    live_dir.mkdir()
+    backup = _integrity_backup(backup_dir, "trading.db")
+    live = _integrity_backup(live_dir, "trading.db")
+    for path, marker in ((backup, "backup"), (live, "live")):
+        with sqlite3.connect(path) as connection:
+            connection.execute("CREATE TABLE source_marker(value TEXT)")
+            connection.execute("INSERT INTO source_marker VALUES (?)", (marker,))
+    real_connect = sqlite3.connect
+    opened_sources = []
+
+    def redirected_connect(*args, **kwargs):
+        held = tmp_path / "held"
+        if redirect == "inode":
+            backup.rename(held)
+            os.link(live, backup)
+        else:
+            backup_dir.rename(held)
+            if redirect == "symlink":
+                backup_dir.symlink_to(live_dir, target_is_directory=True)
+            else:
+                backup_dir.mkdir()
+                os.link(live, backup)
+        try:
+            connection = real_connect(*args, **kwargs)
+            opened_sources.append(connection.execute("SELECT value FROM source_marker").fetchone()[0])
+        finally:
+            if redirect == "inode":
+                backup.unlink()
+                held.rename(backup)
+            else:
+                if redirect == "symlink":
+                    backup_dir.unlink()
+                else:
+                    backup.unlink()
+                    backup_dir.rmdir()
+                held.rename(backup_dir)
+        return connection
+
+    monkeypatch.setattr(readiness.sqlite3, "connect", redirected_connect)
+    result = readiness.read_integrity_check(live, backup, 1)
+
+    assert "live" not in opened_sources, f"SQLite opened the substituted live database; result={result!r}"
+
+
+async def test_ready_detail_does_not_claim_live_consistency(db):
+    report = await _report(db[1])
+
+    detail = _detail(report, "database")
+    assert "backup" in detail and "not the current live database" in detail
+
+
+def test_live_file_changing_during_read_is_unknown(monkeypatch, db):
+    connect = sqlite3.connect
+
+    def connect_then_touch(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+
+        def touch_mid_read(statement):
+            if "SELECT key, value FROM kv" in statement:
+                os.utime(db[1], ns=(1, 1))
+
+        connection.set_trace_callback(touch_mid_read)
+        return connection
+
+    monkeypatch.setattr(readiness.sqlite3, "connect", connect_then_touch)
+
+    snapshot, error = read_only_state_snapshot(db[1])
+
+    assert snapshot is None and "changed during inspection" in error
+
+
+def test_guard_runs_command_only_while_state_is_allowed_under_the_control_lock(trusted_uid, tmp_path):
+    control = tmp_path / "control-state"
+    control.write_bytes(b"allowed-v1\n")
+    probe = tmp_path / "ran"
+    held = (
+        "import fcntl,sys;f=open(sys.argv[1]+'.lock','ab');"
+        "\ntry: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: open(sys.argv[2],'w').write('locked')"
+    )
+
+    assert attestation.guard(control, [sys.executable, "-c", held, str(control), str(probe)]) == 0
+    assert probe.read_text() == "locked"  # a stop/resume could not take the lock meanwhile
+
+    probe.unlink()
+    for content in (b"stopped-v1\n", b"garbage\n"):
+        control.write_bytes(content)
+        with pytest.raises(attestation.AttestationError):
+            attestation.guard(control, [sys.executable, "-c", "open(%r,'w')" % str(probe)])
+        assert not probe.exists()
+
+
+def test_guard_refuses_pending_transition_and_non_root(monkeypatch, trusted_uid, tmp_path):
+    control = tmp_path / "control-state"
+    control.write_bytes(b"allowed-v1\n")
+    Path(f"{control}.pending").write_bytes(b"x")
+    with pytest.raises(attestation.AttestationError):
+        attestation.guard(control, ["true"])
+    Path(f"{control}.pending").unlink()
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid() + 1)
+    with pytest.raises(attestation.AttestationError):
+        attestation.guard(control, ["true"])
+
+
+def test_guard_cli_uses_watchdog_control_environment(monkeypatch, trusted_uid, tmp_path):
+    control = tmp_path / "custom-control"
+    control.write_bytes(b"stopped-v1\n")
+    monkeypatch.setenv("WATCHDOG_CONTROL_STATE_FILE", str(control))
+    probe = tmp_path / "ran"
+
+    assert attestation.main(["guard", "--", sys.executable, "-c", f"open({str(probe)!r}, 'w')"]) == 1
+    assert not probe.exists()
+    assert Path(f"{control}.lock").is_file()
+
+
+def test_issue_cli_rejects_misplaced_options(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(attestation, "issue", lambda *args: calls.append(args) or "allowed")
+
+    with pytest.raises(SystemExit) as exc:
+        attestation.main(["issue", "--output", str(tmp_path / "custom")])
+
+    assert exc.value.code == 2
+    assert calls == []
+
+
+def test_checker_empty_control_environment_uses_watchdog_default(monkeypatch, tmp_path):
+    monkeypatch.setenv("WATCHDOG_CONTROL_STATE_FILE", "")
+    monkeypatch.setattr(readiness, "get_settings", lambda: _settings(data_cache_dir=tmp_path))
+    monkeypatch.setattr(readiness, "read_only_state_snapshot", lambda *args: (None, "unavailable"))
+    observed = []
+    monkeypatch.setattr(
+        readiness, "resolve_operator_control",
+        lambda path, att: (observed.append(path) or None, "unavailable", "none"),
+    )
+
+    assert main([]) == 2
+    assert observed == [Path(readiness._DEFAULT_CONTROL_FILE)]
+
+
+def test_importing_the_checker_attaches_no_log_file(tmp_path):
+    code = (
+        "import logging, scripts.check_live_buy_readiness as r;"
+        "from app.logging_setup import get_logger; get_logger('x');"
+        "import sys;"
+        "sys.exit(any(getattr(h,'baseFilename',None) for h in logging.getLogger().handlers))"
+    )
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_VERSION", "PYTEST_CURRENT_TEST")}
+    result = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parent.parent,
+                            env=env, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+
+
 def _tree_digest(root: Path) -> dict[str, str]:
     return {
         str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -617,6 +1262,7 @@ def test_diagnostics_do_not_mutate_persisted_safety_state(monkeypatch, capsys, t
         store.quarantine_managed_position(name, "o", reason="q")
     control = tmp_path / "control-state"
     control.write_bytes(b"stopped-v1\n" if blocked else b"allowed-v1\n")
+    backup = _integrity_backup(tmp_path)
     client = FakeClient()
     monkeypatch.setattr(readiness, "get_settings", lambda: _settings(
         data_cache_dir=tmp_path,
@@ -624,6 +1270,9 @@ def test_diagnostics_do_not_mutate_persisted_safety_state(monkeypatch, capsys, t
     monkeypatch.setattr("app.exchange.BinanceUSClient", lambda settings=None: client)
     preloaded = _symbol_filters(BTCUSDT=("0.00001", "0.00001", "10"))
     monkeypatch.setattr("app.exchange.filters.SymbolFilters", lambda: preloaded)
+    anchor = sqlite3.connect(path, isolation_level=None)  # like the service: keeps the WAL open
+    anchor.execute("PRAGMA wal_autocheckpoint=0")
+    anchor.execute("SELECT count(*) FROM kv").fetchone()
     before = _tree_digest(tmp_path)
 
     # main() calls asyncio.run(); a worker thread keeps it from replacing the
@@ -632,11 +1281,13 @@ def test_diagnostics_do_not_mutate_persisted_safety_state(monkeypatch, capsys, t
         code = pool.submit(main, [
             "--service-state", "active",
             "--watchdog-control-file", str(control),
+            "--integrity-db", str(backup),
             "--verify-exchange",
         ]).result()
 
     output = capsys.readouterr().out
     assert _tree_digest(tmp_path) == before
+    anchor.close()
     assert client.calls[0] == "account" and "open_orders" in client.calls
     assert all(call.split(":")[0] in {"account", "ticker_price", "open_orders"} for call in client.calls)
     if blocked:
@@ -854,7 +1505,7 @@ async def test_wal_snapshot_is_consistent_while_a_writer_commits(monkeypatch, db
             connection = connect(*args, **kwargs)
 
             def commit_mid_read(statement):
-                if "quick_check" in statement:
+                if "SELECT key, value FROM kv" in statement:
                     _set_kv(anchor, "emergency_halt", {"active": True, "reason": "late"})
                     anchor.execute(
                         "INSERT INTO reconciliation_states(mode,symbol,status,reason,updated_at) "
@@ -930,12 +1581,16 @@ async def test_wal_mode_database_without_wal_uses_immutable_read(db, sidecars):
         shm.write_bytes(b"\x00" * 32768)
     before = _source_bytes(path)
 
-    report = await _report(path)
+    report = await _report(path, live_wal=False)
+    inactive = await _report(path, live_wal=False, service_state="inactive")
 
     assert _source_bytes(path) == before
     assert not Path(f"{path}-wal").exists()
-    assert _status(report)["database"] == READY
-    assert report.authorization == READY
+    # immutable=1 cannot prove a consistent read against a possibly-writing service
+    assert _status(report)["database"] == UNKNOWN
+    assert "immutable=1" in _detail(report, "database")
+    assert report.authorization == UNKNOWN
+    assert _status(inactive)["database"] == READY
 
 
 async def test_wal_without_shm_is_unknown_and_creates_nothing(db):
@@ -947,7 +1602,7 @@ async def test_wal_without_shm_is_unknown_and_creates_nothing(db):
     assert not Path(f"{path}-shm").exists()
     before = _source_bytes(path)
 
-    report = await _report(path)
+    report = await _report(path, live_wal=False)
 
     assert _source_bytes(path) == before
     assert _status(report)["database"] == UNKNOWN
@@ -980,7 +1635,7 @@ async def test_sidecar_changes_during_wal_read_are_unknown(monkeypatch, db, side
         store.kv_set("emergency_halt", {"active": False})
         monkeypatch.setattr(readiness.sqlite3, "connect", connect_and_flag)
         monkeypatch.setattr(readiness, "_file_identity", changed_identity)
-        report = await _report(path)
+        report = await _report(path, live_wal=False)
         monkeypatch.undo()
 
     assert _status(report)["database"] == UNKNOWN
@@ -997,7 +1652,7 @@ async def test_corrupt_wal_mode_database_is_unknown(db):
         data[page_size:] = b"\xa5" * (len(data) - page_size)
         path.write_bytes(bytes(data))
 
-        report = await _report(path)
+        report = await _report(path, live_wal=False)
 
     assert _status(report)["database"] == UNKNOWN
     assert report.authorization == UNKNOWN
@@ -1012,7 +1667,7 @@ async def test_wal_read_failure_is_unknown(monkeypatch, db):
     with _live_wal(path):
         store.kv_set("emergency_halt", {"active": False})
         monkeypatch.setattr(readiness.sqlite3, "connect", failing_connect)
-        report = await _report(path)
+        report = await _report(path, live_wal=False)
 
     assert _status(report)["database"] == UNKNOWN
     assert "OperationalError" in _detail(report, "database")
@@ -1322,6 +1977,7 @@ async def test_lock_diagnostics_do_not_mutate_state_and_only_probe_read_only(tmp
     _hold_recon_lock(store, "4242-live-buy-abc")
     _hold_guard(store, "BTCUSDT", "4343-risk_sell-abc")
     _hold_guard(store, "ETHUSDT", f"{SERVICE_PID}-risk_sell-abc")
+    _integrity_backup(tmp_path)
     before = _tree_digest(tmp_path)
     probe = FakeProcessProbe()
 
@@ -1677,6 +2333,7 @@ async def test_position_accounting_does_not_mutate_state(tmp_path):
     store.record_order_intent({
         "client_order_id": "ctm-ada", "mode": "live", "symbol": "ADAUSDT", "side": "BUY", "qty": "1",
     })
+    _integrity_backup(tmp_path)
     before = _tree_digest(tmp_path)
     client = _exchange({"USDT": "5000", "BTC": "0.01", "ETH": "0.0001", "SOL": "10", "XRP": "100"},
                        {**_PRICES, "XRPUSDT": "1"})

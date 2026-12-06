@@ -324,10 +324,71 @@ python3 /root/deploy_gate.py --verify-running --target "$TARGET" --backup-dir "$
 pgrep -fc "uvicorn app.main:app"                               # must be 1
 ss -ltnpH 'sport = :8000'                                      # pid must equal MainPID
 TARGET=$TARGET bash /root/preflight_readonly.sh 2>&1 | tee "$BK/postflight.log"
+# Hand a cryptobot-readable copy of the step-6 backup over (needs ~13.8 GB free; not /run, which is tmpfs).
+install -d -m 0750 -o root -g cryptobot /var/lib/crypto-bot-readiness
+install -p -m 0440 -o root -g cryptobot "$BK/trading.db" /var/lib/crypto-bot-readiness/trading.db
+# Root issues a fresh attestation of the watchdog state immediately before the check.
+"$APP/.venv/bin/python" -m scripts.operator_control_attestation issue
 runuser -u cryptobot -- env APP_ENV_FILE=/var/lib/crypto-bot/.env "$APP/.venv/bin/python" -m scripts.check_live_buy_readiness \
   --service-state "$(systemctl is-active crypto-bot.service)" \
-  --service-pid "$(systemctl show -p MainPID --value crypto-bot.service)"   # add --verify-exchange for read-only balance/open-order checks
+  --service-pid "$(systemctl show -p MainPID --value crypto-bot.service)" \
+  --integrity-db /var/lib/crypto-bot-readiness/trading.db   # add --verify-exchange for read-only balance/open-order checks
 ```
+
+`--integrity-db` must be a standalone backup produced by step 6 (no sidecars,
+`user_version` equal to the live DB, at most 24 h old, readable by `cryptobot`).
+`quick_check` on it establishes only that backup's page-level integrity at its
+capture time; it does not prove the live database is currently consistent. The
+checker is intended to scan only the backup (subject to the pathname limitation
+below); the `database` condition stays `UNKNOWN` without the backup.
+
+The backup path and all its parent directories must be controlled by trusted
+operators and must not be changed, replaced, remounted or written during the
+check; the backup itself must not be modified. The checker compares path stats
+before and after the scan, but SQLite independently opens the pathname. A
+replacement and restoration between those checks can cause a different file,
+even the live database, to be scanned without detection. The sidecar check is
+also only a point-in-time check. Do not rely on this check with concurrent
+writers or an untrusted/writable backup path; its results do not prove which
+inode SQLite opened under those conditions.
+
+`cryptobot` cannot read the root-only watchdog control directory and its
+permissions must not be loosened. The `issue` step (root only) validates the
+control file and writes a root-owned, 60-second attestation to
+`/run/crypto-bot-readiness/operator-control.v1`; the checker accepts it only
+when the control file is unreadable, and labels the report as a root attestation
+rather than the authoritative file. Missing, malformed, stale or contradictory
+state is `UNKNOWN`. The attestation is advisory: a `watchdog_control.sh stop`
+within its 60 s window is not reflected, so a READY report is never sufficient
+to enable BUYs. The enable/restart step itself must be wrapped (as root) so the
+state is re-read under the watchdog's own control lock, which blocks stop/resume
+until the command exits:
+
+```bash
+"$APP/.venv/bin/python" -m scripts.operator_control_attestation guard -- <enable/restart command>
+```
+
+`guard` refuses unless the control file is still `allowed` with no pending
+transition. It uses `WATCHDOG_CONTROL_STATE_FILE` when set, otherwise the same
+default path as the watchdog; if the watchdog uses a custom path, pass the
+identical path with `--control-file` **before** `guard` or `issue`. A different
+path does not serialize with it. Guard only a short, bounded command that
+finishes after the protected action; never wrap or wait for watchdog runs or
+`watchdog_control.sh` stop/resume/status inside it, directly or indirectly:
+they need the same non-reentrant lock. Guard passes its control path and a
+fail-closed guard-context marker to the child; the watchdog control and
+attestation scripts refuse nested use when they inherit that marker. It is not
+a security boundary: a command can clear its environment, launch a detached
+process or otherwise bypass the marker, so nested locking can still block.
+While held, watchdog runs skip recovery;
+stop/resume wait up to 30 seconds and can fail without recording the requested
+transition. The guard does not limit the command's runtime, so it can suppress
+recovery indefinitely. A command that starts asynchronous work and exits does not protect
+that work after exit; if the guard process is killed, its child may continue
+without the lock. The protocol also assumes the root-only control directory and
+lock file are not replaced while in use. Live state is only conclusive when read as a WAL snapshot (`-wal` +
+`-shm`); an `immutable=1` fallback is `UNKNOWN` unless the service is inactive.
+The checker never attaches `logs/uvicorn.log`.
 
 `--verify-running` refuses unless HEAD is the target and the latest HEAD move
 was to the target; `crypto-bot` is active with a MainPID that started after

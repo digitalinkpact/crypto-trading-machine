@@ -5,7 +5,22 @@ Run as the service account so APP_ENV_FILE points at the deployed env file:
     runuser -u cryptobot -- env APP_ENV_FILE=/var/lib/crypto-bot/.env \
       /opt/crypto-trading-machine/.venv/bin/python -m scripts.check_live_buy_readiness \
       --service-state "$(systemctl is-active crypto-bot.service)" \
-      --service-pid "$(systemctl show -p MainPID --value crypto-bot.service)" [--verify-exchange]
+      --service-pid "$(systemctl show -p MainPID --value crypto-bot.service)" \
+      --integrity-db /path/to/recent/standalone-backup.db \
+      [--verify-exchange]
+
+The checker intends to integrity-scan only the standalone backup supplied via
+``--integrity-db``. Its path, parent directories and contents must remain trusted
+and unchanged throughout the scan: path-stat checks cannot prove which file
+SQLite opened if a path is replaced and restored concurrently. This establishes
+only the backup's page-level integrity, not the live database's current state.
+Without a backup the database condition is UNKNOWN.
+
+The watchdog control directory is root-only. When this process cannot read the
+control file it accepts only a fresh, root-owned attestation written by
+``python3 -m scripts.operator_control_attestation issue`` (run as root immediately
+before); a caller-supplied value is never trusted, and the report names whether the
+state came from the control file or from the attestation.
 
 The report separates four things that must not be conflated:
 
@@ -32,6 +47,7 @@ import os
 import sqlite3
 import stat
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -40,7 +56,11 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import quote
 
-from app.config import get_settings
+# Keep this read-only check from attaching the shared rotating log file (see
+# app/logging_setup.py); it must be set before any app module is imported.
+os.environ["PROFITSTREAM_NO_LOG_FILE"] = "1"
+
+from app.config import get_settings  # noqa: E402
 from app.financial import (
     exchange_balance_maps,
     financial_decimal,
@@ -48,12 +68,14 @@ from app.financial import (
     validate_live_snapshot,
 )
 from app.trading.protective_stops import classify_open_orders
+from scripts import operator_control_attestation as attestation
 
 READY = "READY"
 BLOCKED = "BLOCKED"
 UNKNOWN = "UNKNOWN"
 
 _SCAN_MAX_AGE = timedelta(minutes=5)
+_INTEGRITY_MAX_AGE = timedelta(hours=24)
 # Halt rows the final live-BUY gate requires to be dicts with a boolean `active`.
 _FINAL_GATE_KEYS = ("drawdown_halt", "emergency_halt", "tick_protection")
 # Failure markers that are only written when they engage; absence is healthy.
@@ -219,7 +241,9 @@ def _snapshot_connection(db_path: Path) -> Iterator[tuple[sqlite3.Connection, Pa
 
     if wal_before is None:
         before = path.stat()
-        identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        identity = (
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+        )
         connection = sqlite3.connect(
             f"file:{quote(str(path))}?mode=ro&immutable=1", uri=True, timeout=1
         )
@@ -230,7 +254,7 @@ def _snapshot_connection(db_path: Path) -> Iterator[tuple[sqlite3.Connection, Pa
             connection.close()
         after = path.stat()
         if (
-            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != identity
+            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != identity
             or _file_identity(wal_path) is not None
             or _file_identity(journal_path) is not None
         ):
@@ -278,6 +302,66 @@ class _SnapshotUnavailable(Exception):
     pass
 
 
+def _error_detail(exc: BaseException) -> str:
+    """Exception class, SQLite code and message; SQLite messages carry no row data."""
+    code = getattr(exc, "sqlite_errorname", None)
+    tag = f" [{code}]" if code else ""
+    return _text(f"{type(exc).__name__}{tag}: {exc}", 240)
+
+
+def read_integrity_check(
+    live_path: Path, backup_path: Path, live_user_version: Any = None,
+) -> tuple[list[str] | None, str | None, str | None]:
+    """``PRAGMA quick_check(1)`` on a standalone backup under a stable, trusted path.
+
+    Returns (quick_check rows, error, description of the file that was checked).
+    Path checks cannot bind SQLite's independently opened file to the validated
+    inode if the path is replaced and restored during the check.
+    """
+    try:
+        live = live_path.resolve(strict=True)
+        backup = backup_path.resolve(strict=True)
+        before = os.lstat(backup)
+        if not stat.S_ISREG(before.st_mode):
+            return None, "integrity database is not a regular file", None
+        if os.path.samestat(os.lstat(live), before):
+            return None, "integrity database is the live database; supply a separate backup", None
+        if any(Path(f"{backup}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+            return None, "integrity database has sidecar files; it is not a standalone snapshot", None
+        age = timedelta(seconds=max(0.0, datetime.now(timezone.utc).timestamp() - before.st_mtime))
+        if age > _INTEGRITY_MAX_AGE:
+            return None, f"integrity database is older than {_INTEGRITY_MAX_AGE}", None
+        connection = sqlite3.connect(
+            f"file:{quote(str(backup))}?mode=ro&immutable=1", uri=True, timeout=1
+        )
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            tables = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}
+            missing = [name for name in _REQUIRED_TABLES if name not in tables]
+            if missing:
+                return None, "integrity database is missing required tables: " + ", ".join(missing), None
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if live_user_version is not None and version != live_user_version:
+                return None, (
+                    f"integrity database schema user_version {version!r} differs from the "
+                    f"live database's {live_user_version!r}"
+                ), None
+            result = [str(row[0]) for row in connection.execute("PRAGMA quick_check(1)")]
+        finally:
+            connection.close()
+        after = os.lstat(backup)
+        if (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+            before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+        ):
+            return None, "integrity database changed during the check", None
+        captured = datetime.fromtimestamp(before.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return result, None, f"{backup.name} (last modified {captured}, {age.total_seconds() / 3600:.1f}h old)"
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return None, f"integrity check failed: {_error_detail(exc)}", None
+
+
 def _tables(connection: sqlite3.Connection) -> set[str]:
     return {
         row[0] for row in connection.execute(
@@ -302,10 +386,12 @@ def read_only_kv_snapshot(db_path: Path) -> tuple[dict[str, Any] | None, str | N
     except _SnapshotUnavailable as exc:
         return None, str(exc)
     except (OSError, sqlite3.Error, ValueError) as exc:
-        return None, f"read-only database inspection failed: {type(exc).__name__}"
+        return None, f"read-only database inspection failed: {_error_detail(exc)}"
 
 
-def read_only_state_snapshot(db_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+def read_only_state_snapshot(
+    db_path: Path, integrity_db: Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
     """Read every persisted record the live-BUY gates depend on, read-only."""
     try:
         with _snapshot_connection(db_path) as (connection, _path):
@@ -313,7 +399,6 @@ def read_only_state_snapshot(db_path: Path) -> tuple[dict[str, Any] | None, str 
             missing = [name for name in _REQUIRED_TABLES if name not in _tables(connection)]
             if missing:
                 return None, "database is missing required tables: " + ", ".join(missing)
-            quick_check = [row[0] for row in connection.execute("PRAGMA quick_check")]
             user_version = connection.execute("PRAGMA user_version").fetchone()[0]
             kv: dict[str, Any] = {}
             kv_corrupt: list[str] = []
@@ -349,10 +434,23 @@ def read_only_state_snapshot(db_path: Path) -> tuple[dict[str, Any] | None, str 
                     "WHERE mode='live' AND discrepancy IS NOT NULL ORDER BY checked_at DESC"
                 )
             ]
+        if integrity_db is None:
+            quick_check, integrity_source = None, None
+            integrity_error = (
+                "integrity not verified: the checker only intends to scan a backup; "
+                "supply --integrity-db with a recent standalone backup"
+            )
+        else:
+            quick_check, integrity_error, integrity_source = read_integrity_check(
+                db_path, integrity_db, user_version,
+            )
         return {
+            "read_mode": "immutable" if _file_identity(Path(f"{_path}-wal")) is None else "wal-snapshot",
             "kv": kv,
             "kv_corrupt": kv_corrupt,
             "quick_check": quick_check,
+            "integrity_error": integrity_error,
+            "integrity_source": integrity_source,
             "user_version": user_version,
             "pending_intents": pending_intents,
             "reconciliation_states": reconciliation_states,
@@ -362,7 +460,44 @@ def read_only_state_snapshot(db_path: Path) -> tuple[dict[str, Any] | None, str 
     except _SnapshotUnavailable as exc:
         return None, str(exc)
     except (OSError, sqlite3.Error, ValueError) as exc:
-        return None, f"read-only database inspection failed: {type(exc).__name__}"
+        return None, f"read-only database inspection failed: {_error_detail(exc)}"
+
+
+_CONTROL_FILE_SOURCE = "authoritative watchdog control file"
+_UNREADABLE = "watchdog control state is unreadable"
+
+
+def resolve_operator_control(
+    path: Path, attestation_path: Path | None, *, now: float | None = None,
+) -> tuple[str | None, str | None, str]:
+    """(state, error, source) for the operator-control condition.
+
+    A control file this process can read is authoritative. When it cannot be read
+    (root-only directory), only a root-authored, fresh attestation is accepted; a
+    value supplied any other way is never trusted. A readable file that disagrees
+    with a valid attestation is UNKNOWN.
+    """
+    direct, direct_error = read_operator_control(path)
+    current = time.time() if now is None else now
+    attested, attestation_error = (
+        (None, "no attestation path configured") if attestation_path is None
+        else attestation.verify(attestation_path, now=current)
+    )
+    if direct is not None:
+        if attested is not None and attested[0] != direct:
+            return None, (
+                f"root attestation says {attested[0]!r} but the control file says {direct!r}"
+            ), _CONTROL_FILE_SOURCE
+        return direct, None, _CONTROL_FILE_SOURCE
+    if not (direct_error or "").startswith(_UNREADABLE):
+        return None, direct_error, _CONTROL_FILE_SOURCE
+    if attested is None:
+        return None, f"{direct_error}; no valid root attestation ({attestation_error})", "none"
+    return attested[0], None, (
+        f"root attestation issued {max(0, int(current - attested[1]))}s ago; the control file "
+        "itself was not readable by this process; advisory only, re-validated at the enable "
+        "boundary by 'operator_control_attestation guard'"
+    )
 
 
 def read_operator_control(path: Path) -> tuple[str | None, str | None]:
@@ -375,7 +510,7 @@ def read_operator_control(path: Path) -> tuple[str | None, str | None]:
             return None, "watchdog control state is missing or not a regular file"
         content = path.read_bytes()
     except OSError as exc:
-        return None, f"watchdog control state is unreadable ({type(exc).__name__})"
+        return None, f"{_UNREADABLE} ({_error_detail(exc)})"
     if content == b"allowed-v1\n":
         return "allowed", None
     if content == b"stopped-v1\n":
@@ -467,20 +602,37 @@ def _check_configuration(settings: Any) -> Check:
     return Check("configuration", READY, "live mode, live BUYs and exchange credentials configured")
 
 
-def _check_database(snapshot: dict | None, error: str | None) -> Check:
+def _check_database(snapshot: dict | None, error: str | None, service_state: str = "unknown") -> Check:
     if snapshot is None:
         return Check("database", UNKNOWN, error or "database state unavailable")
     problems = []
-    if snapshot["quick_check"] != ["ok"]:
-        problems.append("PRAGMA quick_check did not return ok")
+    integrity = snapshot.get("quick_check")
+    if integrity is None:
+        problems.append(snapshot.get("integrity_error") or "integrity not verified")
+    elif integrity != ["ok"]:
+        problems.append("PRAGMA quick_check on the integrity backup did not return ok: "
+                        + _text("; ".join(integrity)))
     version = snapshot["user_version"]
     if not isinstance(version, int) or version > 1:
         problems.append(f"schema user_version {version!r} is newer than supported")
     if snapshot["kv_corrupt"]:
         problems.append("corrupt kv rows: " + ", ".join(sorted(snapshot["kv_corrupt"])))
+    if snapshot.get("read_mode") == "immutable" and service_state != "inactive":
+        problems.append(
+            "live state was read with immutable=1 (no WAL snapshot) while the service is not "
+            f"confirmed inactive (service {service_state}); SQLite assumes no concurrent writer "
+            "and file identity/size/timestamp checks cannot prove the read was consistent"
+        )
     if problems:
         return Check("database", UNKNOWN, "; ".join(problems))
-    return Check("database", READY, "read-only snapshot passed integrity checks")
+    return Check("database", READY, (
+        f"live state read via {snapshot.get('read_mode')} "
+        + ("(consistent WAL snapshot)" if snapshot.get("read_mode") == "wal-snapshot"
+           else "(immutable, service inactive, no change detected)")
+        + "; quick_check ok on backup "
+        f"{snapshot.get('integrity_source') or 'unknown'}, which establishes only that backup's "
+        "page-level integrity at that time, not the current live database"
+    ))
 
 
 def _check_autopilot_state(kv: dict) -> Check:
@@ -916,11 +1068,13 @@ def _check_risk_loop(settings: Any, kv: dict, service_state: str, now: datetime)
     return Check("risk_loop", READY, f"risk loop healthy; heartbeat {int(max(age, 0))}s old")
 
 
-def _check_operator_control(control: str | None, control_error: str | None) -> Check:
+def _check_operator_control(
+    control: str | None, control_error: str | None, source: str = _CONTROL_FILE_SOURCE,
+) -> Check:
     if control == "allowed":
-        return Check("operator_control", READY, "watchdog operator control allows recovery")
+        return Check("operator_control", READY, f"watchdog operator control allows recovery (from {source})")
     if control == "stopped":
-        return Check("operator_control", BLOCKED, "operator stop is in force (intentional)")
+        return Check("operator_control", BLOCKED, f"operator stop is in force (intentional; from {source})")
     return Check("operator_control", UNKNOWN, control_error or "watchdog operator control state unavailable")
 
 
@@ -1309,6 +1463,7 @@ def evaluate_readiness(
     service_state: str = "unknown",
     operator_control: str | None = None,
     operator_control_error: str | None = None,
+    operator_control_source: str = _CONTROL_FILE_SOURCE,
     exchange: ExchangeEvidence | None = None,
     now: datetime | None = None,
     service_pid: int | None = None,
@@ -1321,7 +1476,7 @@ def evaluate_readiness(
     if service_state not in _SERVICE_STATES:
         service_state = "unknown"
 
-    checks = [_check_configuration(settings), _check_database(snapshot, snapshot_error)]
+    checks = [_check_configuration(settings), _check_database(snapshot, snapshot_error, service_state)]
     db_checks = (
         "autopilot_state", "halt:drawdown_halt", "halt:emergency_halt", "halt:tick_protection",
         "failure_markers", "entry_status", "reconciliation_records", "order_intents",
@@ -1349,7 +1504,7 @@ def evaluate_readiness(
         checks.append(Check("risk_loop", UNKNOWN, snapshot_error or "database state unavailable"))
     else:
         checks.append(_check_risk_loop(settings, kv, service_state, current_time))
-    checks.append(_check_operator_control(operator_control, operator_control_error))
+    checks.append(_check_operator_control(operator_control, operator_control_error, operator_control_source))
 
     positions, positions_error = _validated_positions(snapshot)
     checks.append(_check_position_limits(settings, positions, positions_error, snapshot, exchange))
@@ -1401,7 +1556,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--watchdog-control-file", type=Path,
-        default=Path(os.environ.get("WATCHDOG_CONTROL_STATE_FILE", _DEFAULT_CONTROL_FILE)),
+        default=Path(os.environ.get("WATCHDOG_CONTROL_STATE_FILE") or _DEFAULT_CONTROL_FILE),
+    )
+    parser.add_argument(
+        "--integrity-db", type=Path, default=None,
+        help="recent standalone backup of the trading DB on which quick_check(1) is run; "
+             "requires a trusted, stable path; the live database is not intentionally scanned",
+    )
+    parser.add_argument(
+        "--operator-control-attestation", type=Path, default=attestation.DEFAULT_ATTESTATION,
+        help="root-issued attestation (python3 -m scripts.operator_control_attestation issue) used "
+             "only when the root-only control file is unreadable; it must be root-owned, not "
+             "writable by others, and under 60s old",
     )
     parser.add_argument(
         "--verify-exchange", action="store_true",
@@ -1415,8 +1581,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"LIVE BUY authorization readiness: {UNKNOWN} (settings unavailable: {type(exc).__name__})")
         return 2
 
-    snapshot, error = read_only_state_snapshot(settings.trading_database_path)
-    control, control_error = read_operator_control(args.watchdog_control_file)
+    snapshot, error = read_only_state_snapshot(settings.trading_database_path, args.integrity_db)
+    control, control_error, control_source = resolve_operator_control(
+        args.watchdog_control_file, args.operator_control_attestation,
+    )
     exchange = None
     if args.verify_exchange:
         from app.exchange import BinanceUSClient
@@ -1432,6 +1600,7 @@ def main(argv: list[str] | None = None) -> int:
         service_state=args.service_state,
         operator_control=control,
         operator_control_error=control_error,
+        operator_control_source=control_source,
         exchange=exchange,
         service_pid=args.service_pid,
     )
