@@ -3,6 +3,7 @@
 
 This script is operator-invoked. It never deletes or overwrites the source
 database and it never promotes a destination until integrity/count checks pass.
+Integrity scans target the backup only; the source is never integrity-scanned.
 """
 from __future__ import annotations
 
@@ -254,10 +255,7 @@ def backup_database(
                 f"backup deadline reached before integrity verification; "
                 f"diagnostics={tracker.snapshot()}"
             )
-        source_integrity = str(source_connection.execute("PRAGMA quick_check(1)").fetchone()[0])
         destination_integrity = str(destination_connection.execute("PRAGMA quick_check(1)").fetchone()[0])
-        if source_integrity != "ok":
-            raise BackupError(f"source integrity check failed: {source_integrity}")
         if destination_integrity != "ok":
             raise BackupError(f"destination integrity check failed: {destination_integrity}")
 
@@ -281,7 +279,8 @@ def backup_database(
             "status": "OK",
             "source": str(source),
             "destination": str(destination),
-            "source_integrity": source_integrity,
+            "source_integrity": None,
+            "source_integrity_note": "not scanned; integrity verification applies only to the backup",
             "destination_integrity": destination_integrity,
             "counts": destination_counts,
             "count_discrepancies": count_discrepancies,

@@ -3,6 +3,8 @@ from __future__ import annotations
 import shutil
 import sqlite3
 
+import pytest
+
 from scripts.backup_trading_db import (
     BackupError,
     BackupStalled,
@@ -34,7 +36,8 @@ def test_backup_database_creates_verified_atomic_destination(tmp_path):
     result = backup_database(source, destination, timeout=5, max_seconds=30)
 
     assert destination.exists()
-    assert result["source_integrity"] == "ok"
+    assert result["source_integrity"] is None
+    assert "not scanned" in result["source_integrity_note"]
     assert result["destination_integrity"] == "ok"
     assert result["counts"] == {
         "positions": 1,
@@ -44,6 +47,48 @@ def test_backup_database_creates_verified_atomic_destination(tmp_path):
         "kv": 1,
     }
     assert (tmp_path / "backup.db.tmp").exists() is False
+
+
+@pytest.mark.parametrize("reject_backup_scan", [False, True])
+def test_integrity_scans_only_the_backup_and_failure_prevents_promotion(
+    tmp_path, monkeypatch, reject_backup_scan,
+):
+    from urllib.parse import unquote
+    import scripts.backup_trading_db as backup_module
+
+    source, destination = tmp_path / "source.db", tmp_path / "backup.db"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE kv (key TEXT PRIMARY KEY)")
+        connection.execute("INSERT INTO kv VALUES ('saved')")
+    destination.write_bytes(b"previous backup")
+    connect = sqlite3.connect
+    scans = []
+
+    def guarded_connect(target, *args, **kwargs):
+        path = unquote(str(target).removeprefix("file:").split("?", 1)[0])
+        connection = connect(target, *args, **kwargs)
+
+        def authorize(action, pragma, _argument, _database, _trigger):
+            if action == sqlite3.SQLITE_PRAGMA and pragma in ("quick_check", "integrity_check"):
+                scans.append(path)
+                if path == str(source) or reject_backup_scan:
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        return connection
+
+    monkeypatch.setattr(backup_module.sqlite3, "connect", guarded_connect)
+    if reject_backup_scan:
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            backup_database(source, destination, timeout=5, max_seconds=30)
+        assert destination.read_bytes() == b"previous backup"
+    else:
+        result = backup_database(source, destination, timeout=5, max_seconds=30)
+        assert result["destination_integrity"] == "ok"
+        assert result["counts"] == {"kv": 1}
+    assert scans == [str(tmp_path / "backup.db.tmp")]
+    assert not (tmp_path / "backup.db.tmp").exists()
 
 
 def test_backup_can_be_restored_and_reopened_by_storage(tmp_path):

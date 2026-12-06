@@ -46,7 +46,7 @@ Stop if any of these hold:
 - tracked files modified in `git status --porcelain` (lines not starting `??`), or unexplained untracked files;
 - more than one `uvicorn app.main:app` process, or port 8000 not owned by `crypto-bot`'s MainPID;
 - an unidentified process holds `trading.db` open;
-- `integrity_check` is not `['ok']`;
+- a required live-state read fails (integrity scans are deferred to the backup in §6, never run against the live DB);
 - unresolved order intents or `order_outcome_unknown` present;
 - local live positions differ from exchange holdings, or open orders without the `pstop-` prefix are unexplained;
 - an active `drawdown_halt` / `emergency_halt` / `tick_protection` without a known reason;
@@ -170,9 +170,12 @@ print("independent quick_check:", con.execute("PRAGMA quick_check").fetchall()[:
 PY
 ```
 
-The utility verifies `quick_check(1)`, table counts and SHA-256 before it
+The utility verifies `quick_check(1)` on the backup only, table counts and SHA-256 before it
 atomically promotes the backup. The `sha256sum` and the independent read-only
 `quick_check` above are the separate verification; both must succeed.
+Neither the backup utility nor preflight runs an integrity scan against the
+source/live database. `source_integrity` is reported as `None`, with an explicit
+note; a passing backup check establishes only the backup's page-level integrity.
 
 > `runuser -u cryptobot` needs write access to `$BK`; if it fails, run the
 > backup as root instead (root can read the DB).
@@ -399,7 +402,7 @@ logged `BOT_REVISION` is **not** evidence of the loaded code — the app reads
 `git rev-parse HEAD` when it logs, so an old process would print the new hash.
 
 Also required: the three halt rows are present and previously active ones are
-**still active**; `integrity_check` `ok`; positions and open orders identical
+**still active**; backup integrity checks `ok`; positions and open orders identical
 to the preflight (except protective SELLs you can account for); no unexpected
 quarantine, reconciliation record or unresolved order intent;
 `risk_loop_last_run` age < 2 min; ticks advancing; no unexplained

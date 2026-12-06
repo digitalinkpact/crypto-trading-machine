@@ -9,10 +9,12 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +31,44 @@ _GIT_ENV = {
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
     "GIT_CONFIG_NOSYSTEM": "1",
 }
+
+
+def test_preflight_database_probe_never_integrity_scans_live_state(tmp_path, monkeypatch, capsys):
+    script = (REPO / "scripts" / "preflight_readonly.sh").read_text()
+    probe = script.split('db = Path(s.data_cache_dir)', 1)[1].split('print("\\n-- positions:")', 1)[0]
+    db = tmp_path / "trading.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE kv (key TEXT PRIMARY KEY)")
+        connection.execute("INSERT INTO kv VALUES ('saved')")
+    connect = sqlite3.connect
+    scans = []
+
+    def guarded_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+
+        def authorize(action, pragma, _argument, _database, _trigger):
+            if action == sqlite3.SQLITE_PRAGMA and pragma in ("quick_check", "integrity_check"):
+                scans.append(pragma)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", guarded_connect)
+    namespace = {
+        "Path": Path, "sqlite3": sqlite3,
+        "s": SimpleNamespace(data_cache_dir=tmp_path, ledger_mode="live"),
+    }
+    try:
+        exec("db = Path(s.data_cache_dir)" + probe, namespace)
+    finally:
+        if "c" in namespace:
+            namespace["c"].close()
+    output = capsys.readouterr().out
+    assert "integrity_check: NOT CHECKED" in output
+    assert "rows kv: 1" in output
+    assert scans == []
 
 
 def _digest(root: Path) -> dict[str, str]:

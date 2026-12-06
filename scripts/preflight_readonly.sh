@@ -144,7 +144,7 @@ if not db.exists():
     raise SystemExit("FATAL: ledger database not found — STOP CONDITION")
 c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
 c.row_factory = sqlite3.Row
-print("integrity_check:", [r[0] for r in c.execute("PRAGMA integrity_check")][:5])
+print("integrity_check: NOT CHECKED here; use a standalone backup with --integrity-db")
 print("journal_mode:", c.execute("PRAGMA journal_mode").fetchone()[0])
 tables = [r[0] for r in c.execute("select name from sqlite_master where type='table'")]
 for t in ("positions", "orders", "closed_trades", "order_intents", "trade_audit", "tick_runs", "kv"):
