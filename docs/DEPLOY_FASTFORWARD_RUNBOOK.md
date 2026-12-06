@@ -467,13 +467,14 @@ python3 /root/deploy_gate.py --verify-running --target "$PREV" --backup-dir "$BK
 
 ## SSH keys (review, not part of deployment)
 
-Two public keys are tracked in the repository; no private key is tracked or in
-history:
+The temporary `copilot-deploy` public-key file has been removed from the
+repository. `deploy/k` remains tracked. Keep both fingerprints below for
+operator review; deleting a repository file does not revoke host or GitHub access.
 
-| File | Comment | Fingerprint |
+| Repository status | Comment | Fingerprint |
 |---|---|---|
-| `scripts/copilot-deploy.pub` | `copilot-deploy` | `SHA256:SBmCwHtVs7HLScSp6axUyAE4gpnb+BCvAw/u73oyU9o` |
-| `deploy/k` | `profitstream-deploy-20261121` (committed as "temporary") | `SHA256:Vl1fUUpSIpL7CuUERxQhkztHFRauYxlPNNU6VLdmI9M` |
+| Public-key file removed | `copilot-deploy` | `SHA256:SBmCwHtVs7HLScSp6axUyAE4gpnb+BCvAw/u73oyU9o` |
+| `deploy/k` still tracked | `profitstream-deploy-20261121` (committed as "temporary") | `SHA256:Vl1fUUpSIpL7CuUERxQhkztHFRauYxlPNNU6VLdmI9M` |
 
 The retired `deploy-now.sh` appended `copilot-deploy` to `/root/.ssh/authorized_keys`
 on every host where it ran. No deployment step in this runbook depends on either key.
@@ -489,8 +490,8 @@ Owner review (operator, outside any deployment window):
    line (match the full key, not the comment); `sshd -t`; verify login with the
    remaining key from a second session before closing the first; record the
    change. Rotate any key whose private half may have been shared.
-4. Remove the public-key files from the repository in a reviewed commit once
-   their status is decided.
+4. Remove the remaining `deploy/k` public-key file from the repository in a
+   reviewed commit once its status is decided.
 
 ## Emergency: block new BUYs, keep protection
 

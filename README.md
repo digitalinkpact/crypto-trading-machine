@@ -96,6 +96,8 @@ See the [development repair and rollout notes](docs/PROFITSTREAM_EXECUTION_REPAI
 
 ## Deployment
 
+- Existing-install deployment and live-BUY readiness: [fast-forward runbook](docs/DEPLOY_FASTFORWARD_RUNBOOK.md)
+- Current architecture and trade lifecycle: [architecture](docs/ARCHITECTURE.md)
 - DigitalOcean runbook: docs/DEPLOY_DIGITALOCEAN.md
 - Bootstrap script: scripts/bootstrap_droplet.sh
 - Systemd unit template: deploy/systemd/crypto-bot.service
