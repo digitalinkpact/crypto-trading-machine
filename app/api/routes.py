@@ -10,7 +10,7 @@ from fastapi import APIRouter, Form, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.config import SYMBOLS, TIMEFRAMES, get_settings
-from app.auth.service import current_user
+from app.auth.service import current_user, request_scheme
 from app.credentials import (
     credentials_present,
     save_binance_credentials,
@@ -885,7 +885,8 @@ async def autopilot_tick(
     if user is None:
         raise HTTPException(status_code=401, detail="session authentication required")
     origin = request.headers.get("origin")
-    if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+    expected_origin = str(request.base_url.replace(scheme=request_scheme(request))).rstrip("/")
+    if origin and origin.rstrip("/") != expected_origin:
         raise HTTPException(status_code=403, detail="same-origin request required")
     settings = get_settings()
     live = autopilot.state.mode != "paper" or not settings.paper_trading or settings.live_mode

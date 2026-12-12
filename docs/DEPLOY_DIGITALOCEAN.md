@@ -12,13 +12,21 @@ This runbook prepares and runs the bot on Ubuntu.
 
 ## 2. Connect
 
-Run from your computer:
+Run from your computer after confirming SSH access:
 
 ```bash
 ssh root@YOUR_PUBLIC_IPV4
 ```
 
 ## 3. Bootstrap app
+
+On a new droplet, the script creates the `cryptobot` account, installs the
+application and optional standalone-risk units, provisions the effective
+service environment at `/var/lib/crypto-bot/.env`, and enables the external
+watchdog timer. It enables `crypto-bot.service`; the separate risk unit stays
+disabled because the in-process risk worker is enabled by default. If choosing
+standalone risk, explicitly configure `RISK_LOOP_IN_PROCESS_ENABLED=false`,
+then enable and verify `crypto-bot-risk.service` before relying on it.
 
 On the droplet:
 
@@ -28,43 +36,76 @@ cd /opt/crypto-trading-machine
 bash scripts/bootstrap_droplet.sh
 ```
 
-If the repo is already cloned, **do not** re-run `bootstrap_droplet.sh` (it now
-refuses on an existing installation). Updates follow the gated, human-approved
+Bootstrap initializes watchdog control to `allowed-v1` only when no existing
+control state exists; it refuses if one is already present. If the repo is
+already cloned, **do not** re-run `bootstrap_droplet.sh` (it refuses on an
+existing installation or control state). Updates follow the gated, human-approved
 [fast-forward runbook](DEPLOY_FASTFORWARD_RUNBOOK.md); never use the retired
 `scripts/deploy-now.sh`.
 
 ## 4. Configure environment
 
-Edit environment file and add fresh API keys.
+Edit the effective systemd environment file and add fresh API keys. Do not edit
+the repository `.env` expecting the service to use it.
 
 ```bash
-nano /opt/crypto-trading-machine/.env
+nano /var/lib/crypto-bot/.env
 ```
 
-Keep these values true while testing:
+Keep these safety settings during testing and deployment:
 
 - DRY_RUN=true
 - PAPER_TRADING=true
+- LIVE_BUYS_ENABLED=false
 
-## 5. Restart and verify
+## 5. HTTPS prerequisites and controlled recovery
 
-```bash
-systemctl restart crypto-bot
-systemctl status crypto-bot --no-pager -l
-journalctl -u crypto-bot -f
-```
+Do not start or restart an existing stopped installation as part of setup.
+Follow the approval, backup, rehearsal and control-state gates in
+[DEPLOY_FASTFORWARD_RUNBOOK.md](DEPLOY_FASTFORWARD_RUNBOOK.md). Keep
+`LIVE_BUYS_ENABLED=false`; starting the app can still place protective SELLs.
+
+Before exposing the dashboard, establish an operator-controlled DNS name and
+verify its A record points to the intended server. A placeholder, an IP address,
+or the machine's local hostname is not evidence of an owned public domain. Do
+not request a certificate until DNS and domain ownership are confirmed. If no
+domain is available, leave the public endpoint unavailable and the existing
+stop state intact.
+
+The uninstalled [Nginx template](../deploy/nginx/profitstream.conf.template)
+is a starting point only. Replace every `__PUBLIC_HOST__` with the verified
+hostname and provision the corresponding certificate before testing or
+installing the configuration. Validate `nginx -t`, certificate renewal using
+the ACME webroot, firewall rules, and the actual public HTTPS endpoint. The
+template listens on IPv4 only; do not publish an AAAA record until IPv6 routing,
+firewall and listener behavior have been separately reviewed.
+
+Configure the TLS proxy to serve that hostname, overwrite client-supplied
+`X-Forwarded-For` and `X-Forwarded-Proto`, preserve the approved `Host`, and
+forward only to `127.0.0.1:8000`. Configure the effective service environment
+with the matching `https://` `BASE_URL`, `FORCE_HTTPS=true`, and
+`AUTH_TRUSTED_PROXIES=127.0.0.1`. The checked-in service disables Uvicorn's
+proxy-header rewriting so the application's explicit proxy trust rules see the
+actual peer. Limit accepted hosts at the proxy. Permit only required proxy
+ports through the firewall; never expose port 8000 publicly.
+
+Once separately authorized and deployed, verify the certificate hostname and
+chain, HTTPS redirects, login and secure cookies, a real HTTPS `/healthz` 200,
+the loopback-only listener, and external port-8000 denial. An HTTP redirect from
+`curl -f http://127.0.0.1:8000/healthz` is not a successful HTTPS health check.
 
 ## 6. Enable app authentication (required)
 
-Set `SESSION_SECRET` (and `BASE_URL`, `FORCE_HTTPS` behind a proxy) in .env, then
-restart `crypto-bot`. All routes except `/healthz` and `/health` require a login
-session. See docs/SECURITY_HARDENING.md.
+Set `SESSION_SECRET` and the proxy settings above in the effective service
+environment as part of an authorized deployment. Routes other than `/healthz`,
+`/health`, `/auth/*`, `/static/*`, and `/favicon.ico` require a login session.
+See [SECURITY_HARDENING.md](SECURITY_HARDENING.md).
 
 ## 7. Security checklist
 
 - Rotate all previously exposed API keys.
 - Use exchange keys with no withdrawal permission.
-- Keep only required ports open (SSH and app endpoint if needed).
+- Keep only required ports open; port 8000 must not be public.
 - Keep firewall enabled.
 - Run host hardening script once: scripts/harden_server.sh
 - Follow docs/SECURITY_HARDENING.md
@@ -76,6 +117,9 @@ coordinated operator stop, verified backup, migration rehearsal,
 `scripts/deploy_gate.py`, `git merge --ff-only`, controlled start, then
 `bash scripts/verify_deploy.sh <TARGET>` (MUST pass before you trust the
 deploy). Do not re-run `bootstrap_droplet.sh` or the retired `deploy-now.sh`.
+Backup destinations and temporary files must not alias the source database or
+its WAL, SHM, or rollback-journal sidecars. Do not remove audit or trading
+records to create space; review available capacity and backup duration first.
 
 ## 9. Verify the droplet matches the repo
 

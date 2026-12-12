@@ -25,6 +25,8 @@ bypass lets any website submit privileged forms from an allow-listed browser.
 Privileged routes additionally keep their own checks: the manual tick requires
 a session, same-origin and `X-Tick-Confirmation`; liquidation and drawdown
 recovery require typed confirmations; trading-mode changes are always refused.
+The exchange wrapper rejects live BUYs, including native stop BUYs, when
+`LIVE_BUYS_ENABLED=false`; protective SELLs remain possible.
 
 Set a long random `SESSION_SECRET` in .env
 (`python -c "import secrets; print(secrets.token_urlsafe(48))"`) and `BASE_URL`.
@@ -47,16 +49,15 @@ in the firewall:
 - The proxy must overwrite (not append to) client-supplied forwarding headers,
   e.g. nginx `proxy_set_header X-Forwarded-For $remote_addr;` and
   `proxy_set_header X-Forwarded-Proto $scheme;`.
-- uvicorn also applies its own proxy-header handling for peers in
-  `FORWARDED_ALLOW_IPS` (default `127.0.0.1`). With no local proxy, pass
-  `--no-proxy-headers` (or set `FORWARDED_ALLOW_IPS` to the proxy only) so a
-  local process cannot rewrite the client address.
+- The checked-in service binds to loopback and passes `--no-proxy-headers`.
+  This prevents Uvicorn from rewriting the peer before the application's own
+  `AUTH_TRUSTED_PROXIES` checks. Restrict accepted `Host` values at the proxy.
+- `BASE_URL` must be the verified public HTTPS origin used in email links.
+  `FORCE_HTTPS` does not provide TLS or a certificate. See
+  [DEPLOY_DIGITALOCEAN.md](DEPLOY_DIGITALOCEAN.md) for prerequisite checks.
 
-Then restart:
-
-```bash
-systemctl restart crypto-bot
-```
+Do not restart a stopped production service outside the documented recovery
+authorization gates.
 
 ## 3. Host hardening
 

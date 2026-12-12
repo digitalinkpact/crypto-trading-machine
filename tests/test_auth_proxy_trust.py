@@ -195,6 +195,19 @@ async def test_forwarded_proto_is_only_trusted_from_a_trusted_proxy(harness, con
         assert response.status_code == 401
 
 
+def test_https_session_cookie_has_security_attributes(monkeypatch):
+    from fastapi.responses import Response
+    from app.auth import routes as auth_routes
+
+    monkeypatch.setattr(auth_routes, "get_settings", lambda: _settings(force_https=True))
+    response = Response()
+    auth_routes._set_session_cookie(
+        response, token="test-token", expires=datetime.now(timezone.utc) + timedelta(hours=1)
+    )
+    cookie = response.headers["set-cookie"].lower()
+    assert "secure" in cookie and "httponly" in cookie and "samesite=lax" in cookie
+
+
 # ── sessions, same-origin and confirmations still govern access ──────────
 
 
@@ -244,6 +257,25 @@ async def test_tick_keeps_same_origin_and_confirmation_checks(harness):
         ok = await client.post("/autopilot/tick", headers={"X-Tick-Confirmation": "RUN_ONE_LIVE_TICK"})
     assert cross.status_code == 403 and unconfirmed.status_code == 400
     assert ok.status_code == 200 and harness.actions.tick.await_count == 1
+
+
+async def test_tick_uses_only_trusted_proxy_scheme_for_same_origin(harness):
+    harness.configure(force_https=True, auth_trusted_proxies=PROXY)
+    token = _session_cookie()
+    headers = {
+        "Origin": "https://bot.test",
+        "X-Forwarded-Proto": "https",
+        "X-Tick-Confirmation": "RUN_ONE_LIVE_TICK",
+    }
+    async with harness.client(PROXY, cookies={"session": token}) as client:
+        ok = await client.post("/autopilot/tick", headers=headers)
+        cross = await client.post("/autopilot/tick", headers={**headers, "Origin": "https://evil.example"})
+    async with harness.client(ATTACKER, cookies={"session": token}) as client:
+        spoofed = await client.post("/autopilot/tick", headers=headers)
+    assert ok.status_code == 200
+    assert cross.status_code == 403
+    assert spoofed.status_code == 308
+    assert harness.actions.tick.await_count == 1
 
 
 async def test_drawdown_recovery_keeps_its_confirmation(harness):

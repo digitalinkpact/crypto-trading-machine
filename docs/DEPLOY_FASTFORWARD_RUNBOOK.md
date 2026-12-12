@@ -290,6 +290,19 @@ Do not start the watchdog timer here.
 
 ## 11. Controlled start: main service first, then crypto-bot-risk
 
+The repository unit uses `SIGTERM` for a graceful stop. With Uvicorn 0.29,
+`SIGINT` is replayed after lifespan shutdown and the Click CLI reports
+`Aborted!` with exit status 1. This change is not active until the unit is
+reviewed and installed through the deployment gates.
+
+This step requires separate recovery authorization and an approved transition
+of the watchdog control state. Do not clear an existing `stopped-v1` marker or
+start the service merely because earlier deployment checks passed. For public
+access, first satisfy the HTTPS prerequisites in
+[DEPLOY_DIGITALOCEAN.md](DEPLOY_DIGITALOCEAN.md); the repo unit binds port 8000
+to loopback. `FORCE_HTTPS=true` can make the local HTTP health probe return 308;
+`curl -f` accepts that redirect and does not verify the TLS endpoint.
+
 Startup (from `app/main.py` lifespan): single-instance lock; startup migrations
 (timed in §7); Binance.US filter preload; `verify_before_trading` (seeds only
 missing halt rows, halts entries on pending intents, reconciliation mismatches,
