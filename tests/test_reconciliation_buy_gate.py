@@ -4,11 +4,13 @@ import asyncio
 import time
 from decimal import Decimal
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 import app.trading.autopilot as autopilot_module
 import app.trading.reconcile as reconcile_module
+from app.trading import risk_loop
 from app.exchange import Order, OrderSide, OrderStatus, OrderType
 from app.signals import EntryStatus
 from app.trading.autopilot import Autopilot
@@ -59,6 +61,7 @@ def _ready_live_autopilot(monkeypatch) -> Autopilot:
         return Decimal("100")
 
     monkeypatch.setattr(autopilot_module, "get_settings", lambda: Settings())
+    monkeypatch.setattr(risk_loop, "_task", SimpleNamespace(done=lambda: False))
     monkeypatch.setattr(autopilot_module, "RiskManager", RiskManager)
     monkeypatch.setattr(autopilot_module.storage, "kv_get", lambda key: values.get(key))
     monkeypatch.setattr(autopilot_module.filters, "_loaded", True)
@@ -95,6 +98,46 @@ async def test_unresolved_reconciliation_blocks_buy_independent_of_emergency_hal
     assert not allowed
     assert reason == "reconciliation_unresolved"
     assert detail["reconciliation_states"][0]["symbol"] == "BTCUSDT"
+
+
+@pytest.mark.parametrize("state", ["UNKNOWN", "FILLS_PENDING"])
+async def test_unresolved_order_or_fill_evidence_blocks_all_live_buys(monkeypatch, state):
+    autopilot = _ready_live_autopilot(monkeypatch)
+    monkeypatch.setattr(autopilot_module.storage, "reconciliation_states", lambda: [])
+    client_order_id = f"ctm-unresolved-{uuid4().hex}"
+    autopilot_module.storage.record_order_intent({
+        "client_order_id": client_order_id, "mode": "live", "symbol": "BTCUSDT",
+        "side": "BUY", "qty": "1",
+    })
+    if state == "UNKNOWN":
+        autopilot_module.storage.update_order_intent(client_order_id, state, {})
+    else:
+        autopilot_module.storage.update_order_intent(
+            client_order_id, "FILLED", {}, recorded=True
+        )
+        autopilot_module.storage.upsert_fill_reconciliation({
+            "client_order_id": client_order_id, "mode": "live", "symbol": "BTCUSDT",
+            "side": "BUY", "stage": state,
+        })
+
+    allowed, reason, _detail = await autopilot._final_live_buy_safety_check(
+        symbol="ETHUSDT", qty=Decimal("1")
+    )
+
+    assert not allowed
+    assert reason == "unresolved_order_intents"
+
+
+async def test_dead_inprocess_risk_worker_blocks_live_buy(monkeypatch):
+    autopilot = _ready_live_autopilot(monkeypatch)
+    monkeypatch.setattr(risk_loop, "_task", SimpleNamespace(done=lambda: True))
+
+    allowed, reason, _detail = await autopilot._final_live_buy_safety_check(
+        symbol="ETHUSDT", qty=Decimal("1")
+    )
+
+    assert not allowed
+    assert reason == "risk_loop_worker_unavailable"
 
 
 async def test_multiple_reconciliation_states_block_if_any_are_unresolved(monkeypatch):

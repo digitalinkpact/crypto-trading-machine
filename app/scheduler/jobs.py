@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -16,7 +18,9 @@ from app.llm import LLMReasoner
 from app.logging_setup import get_logger
 from app.regime import run_learning_cycle
 from app.storage import storage
+from app.storage.db import LIVE_BUY_RECONCILIATION_LOCK
 from app.trading.autopilot import autopilot
+from app.trading.fill_reconcile import reconcile_fills
 from app.trading.performance_analytics import run_and_log_snapshot
 from app.trading.reconcile import reconcile_positions
 from app.trading.portfolio import portfolio_snapshot
@@ -129,6 +133,34 @@ async def reconcile_portfolio() -> None:
         # log without adding any recovery, and one failed cycle shouldn't be
         # treated as fatal for a self-healing background reconciliation job.
         log.exception("portfolio reconcile failed mode=%s: %s", mode, e)
+
+
+async def reconcile_order_fills() -> None:
+    """Verify live order outcomes without racing submission or position reconciliation."""
+    mode = autopilot.state.mode
+    if mode != "live":
+        return
+    owner = f"{os.getpid()}-fill-reconcile-{uuid.uuid4().hex}"
+    try:
+        acquired = storage.try_acquire_lock(
+            LIVE_BUY_RECONCILIATION_LOCK, ttl_seconds=300.0, owner=owner
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.exception("fill reconciliation lock unavailable: %s", exc)
+        return
+    if not acquired:
+        log.info("fill reconciliation skipped; live BUY or portfolio reconciliation is active")
+        return
+    try:
+        result = await reconcile_fills(mode=mode, limit=20)
+        log.info("fill reconciliation mode=%s result=%s", mode, result)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("fill reconciliation job failed: %s", exc)
+    finally:
+        try:
+            storage.release_lock(LIVE_BUY_RECONCILIATION_LOCK, owner=owner)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("fill reconciliation lock release failed: %s", exc)
 
 
 async def performance_analytics_pass() -> None:

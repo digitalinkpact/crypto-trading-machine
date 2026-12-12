@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -27,7 +29,18 @@ class ReadOnlyExchange:
 
     async def get_order_by_client_id(self, symbol, client_order_id):
         self.calls.append(("get_order", symbol, client_order_id))
-        return self.orders.get(client_order_id, ("inconclusive", None))
+        outcome, raw = self.orders.get(client_order_id, ("inconclusive", None))
+        if outcome == "found" and isinstance(raw, dict):
+            raw = dict(raw)
+            raw.setdefault("symbol", symbol)
+            raw.setdefault("clientOrderId", client_order_id)
+            with fill_reconcile.storage._conn() as connection:
+                intent = connection.execute(
+                    "SELECT side FROM order_intents WHERE client_order_id=?", (client_order_id,)
+                ).fetchone()
+            order = fill_reconcile.storage.order_by_client_id("live", client_order_id)
+            raw.setdefault("side", intent["side"] if intent else (order or {}).get("side", "BUY"))
+        return outcome, raw
 
     async def my_trades(self, symbol, order_id):
         self.calls.append(("my_trades", symbol, order_id))
@@ -73,6 +86,39 @@ def _pending():
     return {i["client_order_id"] for i in fill_reconcile.storage.pending_order_intents("live")}
 
 
+def test_fill_reconciliation_is_registered_with_runtime_scheduler():
+    from app.scheduler.jobs import reconcile_order_fills
+    from app.scheduler.scheduler import build_scheduler
+
+    job = build_scheduler().get_job("fill_reconcile")
+
+    assert job is not None
+    assert job.func is reconcile_order_fills
+
+
+async def test_scheduled_fill_reconciliation_uses_shared_safety_lock(monkeypatch):
+    from app.scheduler import jobs
+
+    monkeypatch.setattr(jobs.autopilot.state, "mode", "live")
+    acquired = []
+    released = []
+    reconcile = AsyncMock(return_value={"checked": 1})
+    monkeypatch.setattr(
+        jobs.storage, "try_acquire_lock",
+        lambda name, *, ttl_seconds, owner: acquired.append((name, owner)) or True,
+    )
+    monkeypatch.setattr(
+        jobs.storage, "release_lock", lambda name, *, owner: released.append((name, owner))
+    )
+    monkeypatch.setattr(jobs, "reconcile_fills", reconcile)
+
+    await jobs.reconcile_order_fills()
+
+    assert acquired and acquired[0][0] == "live_buy_reconciliation"
+    assert released == acquired
+    reconcile.assert_awaited_once_with(mode="live", limit=20)
+
+
 @pytest.mark.parametrize("quantity", [None, "bad", "NaN", "Infinity", "-1"])
 async def test_invalid_exchange_execution_cannot_resolve_intent(halts, quantity):
     _intent("ctm-invalid", status="UNKNOWN")
@@ -88,7 +134,7 @@ async def test_invalid_exchange_execution_cannot_resolve_intent(halts, quantity)
 
 @pytest.mark.parametrize("field,value", [
     ("qty", "NaN"), ("price", "0"), ("quoteQty", "Infinity"),
-    ("commission", "-1"),
+    ("commission", "-1"), ("commissionAsset", None),
 ])
 async def test_invalid_trade_cannot_verify_fill(halts, field, value):
     _intent("ctm-invalid-trade", status="UNKNOWN")
@@ -102,6 +148,24 @@ async def test_invalid_trade_cannot_verify_fill(halts, field, value):
     assert "ctm-invalid-trade" in _pending()
     assert summary["discrepancies"]
     assert fill_reconcile.storage.fill_reconciliation("ctm-invalid-trade")["stage"] == "UNVERIFIED"
+    assert halts
+
+
+async def test_order_quote_mismatch_is_unverified(halts):
+    _intent("ctm-quote", status="UNKNOWN")
+    exchange = ReadOnlyExchange(
+        orders={"ctm-quote": ("found", {
+            "status": "FILLED", "orderId": 10, "executedQty": "1", "cummulativeQuoteQty": "101",
+        })},
+        trades={10: [_trade(1, 10, "1")]},
+    )
+
+    await reconcile_fills(client=exchange)
+
+    row = fill_reconcile.storage.fill_reconciliation("ctm-quote")
+    assert row["stage"] == "UNVERIFIED"
+    assert row["discrepancy"] == "exchange_quote_mismatch"
+    assert "ctm-quote" in _pending()
     assert halts
 
 
@@ -122,6 +186,56 @@ async def test_filled_order_verified_from_trades_with_duplicate_records(halts):
     assert row["exchange_order_id"] == "11" and row["discrepancy"] is None
     assert summary["discrepancies"] == [] and halts == []
     assert "ctm-1" not in _pending()
+
+
+async def test_order_identity_mismatch_cannot_verify_or_resolve_fill(halts):
+    client_order_id = f"ctm-identity-{uuid4().hex}"
+    _intent(client_order_id)
+    _book_fill(client_order_id, "1")
+    exchange = ReadOnlyExchange(
+        orders={
+            client_order_id: (
+                "found",
+                {
+                    "symbol": "ETHUSDT", "clientOrderId": "other-order",
+                    "status": "FILLED", "orderId": 110, "executedQty": "1",
+                },
+            ),
+        },
+        trades={110: [_trade(1, 110, "1")]},
+    )
+
+    await reconcile_fills("live", client=exchange)
+
+    row = fill_reconcile.storage.fill_reconciliation(client_order_id)
+    assert row["stage"] == "UNVERIFIED"
+    assert row["discrepancy"] == "order_identity_mismatch"
+    assert client_order_id in {
+        intent["client_order_id"]
+        for intent in fill_reconcile.storage.order_intents_for_reconciliation("live")
+    }
+    assert halts
+
+
+async def test_order_side_mismatch_cannot_verify_or_resolve_fill(halts):
+    _intent("ctm-wrong-side", side="BUY")
+    _book_fill("ctm-wrong-side", "1")
+    exchange = ReadOnlyExchange(
+        orders={"ctm-wrong-side": ("found", {
+            "side": "SELL", "status": "FILLED", "orderId": 110, "executedQty": "1",
+        })},
+        trades={110: [_trade(1, 110, "1")]},
+    )
+
+    await reconcile_fills("live", client=exchange)
+
+    row = fill_reconcile.storage.fill_reconciliation("ctm-wrong-side")
+    assert row["stage"] == "UNVERIFIED"
+    assert row["discrepancy"] == "order_identity_mismatch"
+    assert "ctm-wrong-side" in {
+        intent["client_order_id"] for intent in fill_reconcile.storage.unresolved_order_intents("live")
+    }
+    assert halts
 
 
 async def test_api_success_without_trade_records_is_not_a_verified_fill(halts):
@@ -285,6 +399,13 @@ def test_summarize_trades_sums_commission_per_asset():
                                 _trade(2, 5, "1", asset="USDT", commission="0.02")], 5)
     assert summary["qty"] == Decimal("2")
     assert summary["commission"] == {"BNB": "0.001", "USDT": "0.02"}
+
+
+def test_summarize_trades_rejects_records_without_id_or_timestamp():
+    trade = _trade(None, 5, "1")
+
+    with pytest.raises(ValueError, match="lacks trade ID and timestamp"):
+        summarize_trades([trade], 5)
 
 
 async def test_expired_market_order_with_partial_execution_is_booked(monkeypatch):

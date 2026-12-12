@@ -411,8 +411,7 @@ class Settings(BaseSettings):
     # the PRIMARY stop. The exchange stop sits exchange_stop_buffer_pct BEYOND
     # (below, for a long) the software stop so the software stop fires first in
     # normal operation and this only catches a bot-down/stalled-loop catastrophe.
-    # All bot stop orders carry exchange_stop_coid_prefix so orphan cleanup only
-    # ever touches our own orders.
+    # Prefix-only unmatched orders require operator ownership review.
     exchange_native_stops_enabled: bool = False
     exchange_stop_buffer_pct: float = Field(0.01, ge=0.0, le=0.10)
     exchange_stop_coid_prefix: str = "pstop-"

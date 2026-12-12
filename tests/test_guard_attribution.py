@@ -19,6 +19,7 @@ from app.exchange.client import BinanceUSClient
 from app.exchange.models import OrderSide, OrderType
 from app.signals import EntryStatus
 from app.storage.db import LIVE_BUY_RECONCILIATION_LOCK, managed_position_lock_name
+from app.trading import risk_loop
 from app.trading import autopilot as ap_module
 from app.trading import portfolio as portfolio_module
 from app.trading.autopilot import Autopilot
@@ -295,6 +296,7 @@ async def test_cancelled_order_operation_still_quarantines(ap):
 @pytest.fixture
 def buy_ready(monkeypatch):
     settings = _settings(live_buys_enabled=True)
+    monkeypatch.setattr(risk_loop, "_task", SimpleNamespace(done=lambda: False))
     monkeypatch.setattr(ap_module, "get_settings", lambda: settings)
     storage = ap_module.storage
     storage.open_position(symbol="BTCUSDT", mode="live", qty=0.01, entry_price=40000.0, agents=["a"])

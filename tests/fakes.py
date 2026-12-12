@@ -131,7 +131,7 @@ class FakeExchange:
         }
         self.filled[coid] = raw
         if trades is not None:
-            self.trades[str(order_id)] = trades
+            self.trades[str(order_id)] = [dict(trade, id=trade.get("id", index)) for index, trade in enumerate(trades)]
         return raw
 
     async def my_trades(self, symbol: str, order_id) -> list[dict]:
@@ -165,7 +165,7 @@ class FakeExchange:
         raw["executedQty"] = str(qty)
         raw["cummulativeQuoteQty"] = str(qty * price)
         self.trades[str(raw["orderId"])] = [{
-            "orderId": raw["orderId"], "qty": str(qty), "price": str(price),
+            "id": 1, "orderId": raw["orderId"], "qty": str(qty), "price": str(price),
             "commission": str(qty * price * self.fee_rate), "commissionAsset": "USDT",
         }]
         self.filled[client_order_id] = raw

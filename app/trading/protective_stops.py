@@ -5,8 +5,8 @@ risk loop stays PRIMARY. The exchange stop sits exchange_stop_buffer_pct BEYOND
 (below, for a long) the software stop, so the software stop fires first in
 normal operation and this only catches a bot-down / stalled-loop catastrophe.
 
-All bot stop orders carry a deterministic client-order-id with
-exchange_stop_coid_prefix, so orphan cleanup only ever touches our own orders.
+Bot stop orders carry a deterministic client-order-id with
+exchange_stop_coid_prefix. A prefix alone does not establish ownership.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from app.trading.execution_context import (
 )
 
 log = get_logger(__name__)
+_STOP_QTY_TOLERANCE = Decimal("1e-8")
 
 
 def stop_coid(prefix: str, symbol: str, entry_ts: str) -> str:
@@ -35,7 +36,9 @@ def stop_coid(prefix: str, symbol: str, entry_ts: str) -> str:
 
 
 def classify_open_orders(
-    orders: list[dict], positions: list[dict], settings
+    orders: list[dict], positions: list[dict], settings, *,
+    exchange_balances: Optional[dict[str, Decimal]] = None,
+    symbol_filters=None,
 ) -> tuple[dict[str, dict], list[dict], set[str]]:
     """Split exchange open orders into expected protective stops and conflicts.
 
@@ -64,18 +67,48 @@ def classify_open_orders(
         if position is None:
             unexpected_orders.append(order)
             continue
+        position_symbol = str(position.get("symbol", "")).upper()
         try:
-            order_qty = float(order.get("origQty", "0"))
-            position_qty = float(position.get("qty", "0"))
-        except (TypeError, ValueError):
+            order_qty = Decimal(str(order.get("origQty", "0")))
+            executed_qty = Decimal(str(order.get("executedQty", "0")))
+            stop_price = Decimal(str(order.get("stopPrice", "0")))
+            position_qty = Decimal(str(position.get("qty", "0")))
+            if not all(value.is_finite() for value in (order_qty, executed_qty, stop_price, position_qty)):
+                raise ValueError("non-finite protective stop quantity")
+            if stop_price <= 0:
+                raise ValueError("protective stop price must be positive")
+            required_qty = position_qty
+            if exchange_balances is not None:
+                base_asset = position_symbol.removesuffix("USDT")
+                if base_asset not in exchange_balances:
+                    raise ValueError("exchange balance missing for protective stop")
+                exchange_qty = Decimal(str(exchange_balances[base_asset]))
+                if not exchange_qty.is_finite() or exchange_qty < 0:
+                    raise ValueError("invalid exchange quantity for protective stop")
+                required_qty = min(position_qty, exchange_qty)
+                if symbol_filters is not None and getattr(symbol_filters, "loaded", False):
+                    required_qty = symbol_filters.round_qty(position_symbol, required_qty)
+            remaining_qty = order_qty - executed_qty
+            quantity_matches = (
+                abs(remaining_qty - required_qty) <= Decimal("1e-8")
+                if exchange_balances is not None
+                else 0 < remaining_qty <= position_qty
+            )
+        except (TypeError, ValueError, ArithmeticError):
             unexpected_orders.append(order)
             continue
         if (
-            str(order.get("side", "")).upper() == "SELL"
+            str(order.get("symbol", "")).upper() == position_symbol
+            and str(order.get("side", "")).upper() == "SELL"
             and str(order.get("type", "")).upper() == "STOP_LOSS"
             and str(order.get("status", "")).upper() in {"NEW", "PARTIALLY_FILLED"}
-            and 0 < order_qty <= position_qty
+            and executed_qty <= order_qty
+            and remaining_qty > 0
+            and quantity_matches
         ):
+            if coid in active_stops:
+                unexpected_orders.append(order)
+                continue
             active_stops.add(coid)
         else:
             unexpected_orders.append(order)
@@ -275,8 +308,9 @@ class ProtectiveStopManager:
             quarantine_position(symbol, "protective stop fill evidence is incomplete")
             return None
         fee, fee_asset = await self._fill_commission(symbol, raw)
-        if position_is_quarantined(symbol):
-            return None
+        if fee is None or fee_asset is None or position_is_quarantined(symbol):
+            quarantine_position(symbol, "protective stop fee evidence is incomplete")
+            return {"status": "AMBIGUOUS"}
         return {
             "status": "FILLED",
             "executed_qty": executed_qty,
@@ -288,10 +322,7 @@ class ProtectiveStopManager:
     async def _fill_commission(
         self, symbol: str, raw: dict
     ) -> tuple[Optional[Decimal], Optional[str]]:
-        """Recover the stop's REAL commission from myTrades by orderId. Returns
-        (total, asset) only when every trade for the order paid commission in the
-        SAME asset; otherwise (None, None) so the caller models the fee rather
-        than fabricate one. A failed/empty lookup also yields (None, None)."""
+        """Return a verified single-asset commission or leave it unresolved."""
         order_id = raw.get("orderId")
         if order_id is None:
             return None, None
@@ -302,37 +333,22 @@ class ProtectiveStopManager:
             raise
         except Exception:  # noqa: BLE001
             return None, None
-        total = Decimal("0")
-        asset: Optional[str] = None
-        matched = False
-        mixed = False
-        if not isinstance(trades, list):
+        from app.trading.fill_reconcile import QTY_TOLERANCE, summarize_trades
+
+        try:
+            summary = summarize_trades(trades, order_id)
+            executed = financial_decimal(raw.get("executedQty"), "stop executed quantity", positive=True)
+            quote = financial_decimal(raw.get("cummulativeQuoteQty"), "stop executed quote", positive=True)
+            if abs(summary["qty"] - executed) > QTY_TOLERANCE or abs(summary["quote"] - quote) > QTY_TOLERANCE:
+                return None, None
+        except ValueError:
             quarantine_position(symbol, "invalid protective stop trade evidence")
-            raise ValueError("invalid protective stop trade list")
-        for t in trades:
-            if not isinstance(t, dict):
-                quarantine_position(symbol, "invalid protective stop trade evidence")
-                raise ValueError("invalid protective stop trade")
-            if str(t.get("orderId")) != str(order_id):
-                continue
-            try:
-                commission = financial_decimal(t.get("commission"), "stop fill commission")
-                financial_decimal(t.get("qty"), "stop trade quantity", positive=True)
-                financial_decimal(t.get("price"), "stop trade price", positive=True)
-            except ValueError:
-                quarantine_position(symbol, "invalid protective stop trade evidence")
-                raise
-            fill_asset = t.get("commissionAsset")
-            if asset is None:
-                asset = fill_asset
-            elif fill_asset != asset:
-                mixed = True
-            total += commission
-            financial_decimal(total, "total stop commission")
-            matched = True
-        if not matched or asset is None or mixed:
             return None, None
-        return total, asset
+        commissions = summary["commission"]
+        if len(commissions) != 1 or "?" in commissions:
+            return None, None
+        asset, amount = next(iter(commissions.items()))
+        return Decimal(amount), asset
 
     async def ratchet(self, symbol: str, qty, software_stop_price, entry_ts: str) -> Optional[Order]:
         """Move the exchange stop UP only (never down), and only by at least
@@ -357,11 +373,10 @@ class ProtectiveStopManager:
     async def reconcile(
         self, desired: dict[str, StopPlan], *, symbol: Optional[str] = None
     ) -> dict:
-        """Ensure every open position has its stop and no orphans linger.
+        """Ensure every open position has its stop and unmatched orders are flagged.
 
         `desired` maps symbol -> StopPlan (one per open position). Places any
-        missing stop; cancels ORPHANS = our-prefix stops whose coid matches no
-        desired position. NEVER touches non-prefix orders.
+        missing stop; flags unmatched prefix orders for operator review.
         """
         existing = await self.list_bot_stops(symbol)
         by_coid = {o.get("clientOrderId"): o for o in existing}
@@ -372,12 +387,51 @@ class ProtectiveStopManager:
         canceled_orphans: list[str] = []
 
         for sym, plan in desired.items():
-            if plan.coid in by_coid:
+            existing_order = by_coid.get(plan.coid)
+            if existing_order is None:
+                if await self.place(plan) is not None:
+                    placed.append(sym)
+                else:
+                    failed.append(sym)
+            elif self._matches_plan(existing_order, plan):
                 kept.append(sym)
-            elif await self.place(plan) is not None:
-                placed.append(sym)
             else:
-                failed.append(sym)
+                order_symbol = str(existing_order.get("symbol", "")).upper()
+                if order_symbol != sym.upper():
+                    quarantine_position(sym, "protective stop client ID belongs to another symbol", plan.coid)
+                    failed.append(sym)
+                    continue
+                try:
+                    original = financial_decimal(
+                        existing_order.get("origQty"), "stop original quantity", positive=True
+                    )
+                    executed = financial_decimal(
+                        existing_order.get("executedQty", "0"), "stop executed quantity"
+                    )
+                except ValueError:
+                    original, executed = Decimal("0"), Decimal("0")
+                if (
+                    str(existing_order.get("status", "")).upper() != "NEW"
+                    or str(existing_order.get("side", "")).upper() != "SELL"
+                    or str(existing_order.get("type", "")).upper() != "STOP_LOSS"
+                    or executed != 0
+                    or original <= 0
+                ):
+                    quarantine_position(sym, "protective stop mismatch is not safely replaceable", plan.coid)
+                    failed.append(sym)
+                    continue
+                try:
+                    await self._client.cancel_order(sym, plan.coid)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("mismatched protective stop cancel failed for %s: %s", sym, exc)
+                state, _raw = await self.inspect_order(sym, plan.coid)
+                if state not in {"canceled", "absent"}:
+                    quarantine_position(sym, f"mismatched protective stop cancellation: {state}", plan.coid)
+                    failed.append(sym)
+                elif await self.place(plan) is not None:
+                    placed.append(sym)
+                else:
+                    failed.append(sym)
             guard = (position_guards.get() or {}).get(sym.upper())
             if guard is not None and guard.quarantined:
                 return {"placed": placed, "failed": failed, "kept": kept,
@@ -385,18 +439,32 @@ class ProtectiveStopManager:
 
         for coid, o in by_coid.items():
             if coid not in desired_coids:
-                try:
-                    await self._client.cancel_order(o.get("symbol"), coid)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("orphan stop cancel failed %s: %s", coid, exc)
-                state, _raw = await self.inspect_order(str(o.get("symbol") or ""), coid)
-                if state == "canceled":
-                    canceled_orphans.append(coid)
-                else:
-                    quarantine_position(
-                        str(o.get("symbol") or ""), f"orphan stop cancellation: {state}", coid
-                    )
-                    failed.append(coid)
+                quarantine_position(str(o.get("symbol") or ""), "unmatched stop ownership", coid)
+                log.error("unmatched protective-stop prefix; ownership requires review: %s", coid)
+                failed.append(coid)
 
         return {"placed": placed, "failed": failed, "kept": kept,
                 "canceled_orphans": canceled_orphans}
+
+    @staticmethod
+    def _matches_plan(order: dict, plan: StopPlan) -> bool:
+        if (
+            str(order.get("symbol", "")).upper() != plan.symbol.upper()
+            or str(order.get("side", "")).upper() != "SELL"
+            or str(order.get("type", "")).upper() != "STOP_LOSS"
+            or str(order.get("status", "")).upper() not in {"NEW", "PARTIALLY_FILLED"}
+        ):
+            return False
+        try:
+            original = financial_decimal(order.get("origQty"), "stop original quantity", positive=True)
+            executed = financial_decimal(order.get("executedQty", "0"), "stop executed quantity")
+            stop_price = financial_decimal(order.get("stopPrice"), "stop price", positive=True)
+        except ValueError:
+            return False
+        remaining = original - executed
+        return (
+            executed <= original
+            and remaining > 0
+            and stop_price > 0
+            and abs(remaining - plan.qty) <= _STOP_QTY_TOLERANCE
+        )

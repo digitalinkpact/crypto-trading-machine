@@ -6,8 +6,11 @@ the fixes for the historical duplicate-order / negative-balance corruption.
 from __future__ import annotations
 
 import multiprocessing
+import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 
 import pytest
 
@@ -30,6 +33,43 @@ def _hold_position_lock_in_child(db_path, result_queue):
     result_queue.put((acquired, owner))
     if acquired:
         time.sleep(30)
+
+
+def test_concurrent_storage_writes_survive_wal_contention(tmp_path):
+    stores = [Storage(path=tmp_path / "stress.db") for _index in range(4)]
+
+    def write_keys(index):
+        for sequence in range(100):
+            stores[index].kv_set(f"stress:{index}:{sequence}", sequence)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(write_keys, range(4)))
+
+    for index in range(4):
+        for sequence in range(100):
+            assert stores[0].kv_get(f"stress:{index}:{sequence}") == sequence
+    with stores[0]._conn() as connection:
+        assert connection.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+
+
+def test_tick_audit_compact_json_preserves_evidence_after_update(tmp_path):
+    store = _fresh_storage(tmp_path)
+    indicators = {"nested": [1, {"label": "a, b: c", "amount": Decimal("1.25")}], "valid": True}
+    filters = {"reason": "text with spaces", "values": [None, False, 2]}
+    decision_id = store.record_tick_audit(
+        mode="live", symbol="BTCUSDT", timeframe="1d", action="HOLD", score=4,
+        executed=False, reason="test", indicators=indicators, filters=filters,
+    )
+    row = store.recent_tick_audit(1)[0]
+    assert json.loads(row["indicators"]) == {"nested": [1, {"label": "a, b: c", "amount": "1.25"}], "valid": True}
+    assert json.loads(row["filters"]) == filters
+    assert len(row["indicators"]) < len(json.dumps(indicators, default=str))
+    assert len(row["filters"]) < len(json.dumps(filters, default=str))
+
+    store.update_tick_execution(decision_id, outcome="blocked", submitted=False)
+    updated = store.recent_tick_audit(1)[0]
+    assert json.loads(updated["filters"]) == {**filters, "final_outcome": "blocked", "submitted": False}
+    assert len(updated["filters"]) < len(json.dumps(json.loads(updated["filters"])))
 
 
 def test_reconciliation_state_persists_and_clears(tmp_path):
@@ -112,6 +152,37 @@ def test_unrecorded_verified_sell_intents_are_selected_for_recovery(tmp_path):
     assert s.verified_unrecorded_sell_intents_after(
         mode="live", symbol="SOLUSDT",
     ) == []
+
+
+def test_order_reconciliation_batch_prefers_least_recently_checked_intents(tmp_path):
+    s = _fresh_storage(tmp_path)
+    for coid in ("checked-earlier", "checked-later"):
+        s.record_order_intent({
+            "client_order_id": coid, "mode": "live", "symbol": "BTCUSDT",
+            "side": "BUY", "qty": "1",
+        })
+        s.update_order_intent(coid, "UNKNOWN", {})
+    with s._lock, s._conn() as connection:
+        connection.execute(
+            "UPDATE order_intents SET updated_at=? WHERE client_order_id=?",
+            ("2026-01-02T00:00:00+00:00", "checked-earlier"),
+        )
+        connection.execute(
+            "UPDATE order_intents SET updated_at=? WHERE client_order_id=?",
+            ("2026-01-01T00:00:00+00:00", "checked-later"),
+        )
+    for coid, checked_at in (
+        ("checked-earlier", "2025-01-01T00:00:00+00:00"),
+        ("checked-later", "2025-02-01T00:00:00+00:00"),
+    ):
+        s.upsert_fill_reconciliation({
+            "client_order_id": coid, "mode": "live", "symbol": "BTCUSDT",
+            "side": "BUY", "stage": "UNVERIFIED", "checked_at": checked_at,
+        })
+
+    rows = s.order_intents_for_reconciliation("live", limit=1)
+
+    assert [row["client_order_id"] for row in rows] == ["checked-earlier"]
 
 
 def test_closed_and_order_cursors_paginate_independently(tmp_path):

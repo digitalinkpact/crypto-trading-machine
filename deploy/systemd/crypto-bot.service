@@ -12,12 +12,13 @@ WorkingDirectory=/opt/crypto-trading-machine
 Environment=PYTHONUNBUFFERED=1
 Environment=APP_ENV_FILE=/var/lib/crypto-bot/.env
 EnvironmentFile=/var/lib/crypto-bot/.env
-ExecStart=/opt/crypto-trading-machine/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+ExecCondition=+/bin/bash -c 'test -f /var/lib/crypto-bot-watchdog/control-state && test ! -L /var/lib/crypto-bot-watchdog/control-state && test ! -e /var/lib/crypto-bot-watchdog/control-state.pending && test ! -L /var/lib/crypto-bot-watchdog/control-state.pending && /usr/bin/cmp -s /var/lib/crypto-bot-watchdog/control-state <(printf "allowed-v1\n")'
+ExecStart=/opt/crypto-trading-machine/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-headers
 Restart=always
 RestartSec=3
 TimeoutStartSec=180
 TimeoutStopSec=30
-KillSignal=SIGINT
+KillSignal=SIGTERM
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

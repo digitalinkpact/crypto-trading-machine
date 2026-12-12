@@ -104,6 +104,26 @@ async def test_live_buy_kill_switch_rejects_direct_client_call():
 
 
 @pytest.mark.asyncio
+async def test_live_buy_kill_switch_rejects_stop_order_with_position_guard():
+    from app.trading.autopilot import Autopilot
+
+    settings = Settings(dry_run=False, paper_trading=False, live_buys_enabled=False)
+    client = BinanceUSClient(settings=settings)
+    client._spot = MagicMock()
+    autopilot = Autopilot()
+    acquired, name, owner = autopilot._acquire_managed_position_guard("BTCUSDT", "test-buy-stop")
+    assert acquired
+    try:
+        order = await client.place_stop_loss(
+            "BTCUSDT", Decimal("0.001"), Decimal("100"), side=OrderSide.BUY
+        )
+    finally:
+        autopilot._release_managed_position_guard(name, owner)
+    assert order.status is OrderStatus.REJECTED
+    client._spot.new_order.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_live_order_sets_avg_fill_price_from_fills():
     settings = Settings(dry_run=False, paper_trading=False, live_buys_enabled=True)
     c = BinanceUSClient(settings=settings)

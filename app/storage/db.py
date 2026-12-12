@@ -635,6 +635,22 @@ class Storage:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def unresolved_order_intents(self, mode: str) -> list[dict]:
+        """Return any order lacking a terminal, discrepancy-free exchange check."""
+        with self._lock, self._conn() as connection:
+            rows = connection.execute(
+                "SELECT i.client_order_id,i.symbol,i.side,i.status FROM order_intents i "
+                "LEFT JOIN fill_reconciliation r ON r.client_order_id=i.client_order_id "
+                "WHERE i.mode=? AND (i.status IN ('SUBMITTING','UNKNOWN','NEW','PARTIALLY_FILLED') "
+                "OR (i.status='FILLED' AND i.recorded=0) OR r.client_order_id IS NULL "
+                "OR r.discrepancy IS NOT NULL OR r.stage NOT IN "
+                "('FILLED_VERIFIED','PARTIAL_TERMINAL_VERIFIED','CANCELED','EXPIRED',"
+                "'EXCHANGE_REJECTED','NOT_ON_EXCHANGE')) "
+                "ORDER BY COALESCE(r.checked_at,'') ASC,i.updated_at ASC",
+                (mode,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     # ── KV (used for autopilot state) ────────────────────────────────
     def kv_set(self, key: str, value: Any) -> None:
         payload = json.dumps(value, default=str)
@@ -1226,7 +1242,7 @@ class Storage:
                 "OR (i.status='FILLED' AND i.recorded=0) OR r.client_order_id IS NULL OR r.discrepancy IS NOT NULL "
                 "OR r.stage NOT IN ('FILLED_VERIFIED','PARTIAL_TERMINAL_VERIFIED','CANCELED','EXPIRED',"
                 "'EXCHANGE_REJECTED','NOT_ON_EXCHANGE')) "
-                "ORDER BY i.updated_at DESC LIMIT ?",
+                "ORDER BY COALESCE(r.checked_at,'') ASC,i.updated_at ASC LIMIT ?",
                 (mode, limit),
             ).fetchall()
         return [dict(row) for row in rows]
@@ -1924,8 +1940,8 @@ class Storage:
                     int(score),
                     1 if executed else 0,
                     reason,
-                    json.dumps(indicators or {}, default=str),
-                    json.dumps(filters or {}, default=str),
+                    json.dumps(indicators or {}, default=str, separators=(",", ":")),
+                    json.dumps(filters or {}, default=str, separators=(",", ":")),
                     (current_execution.get() or {}).get("tick_id"),
                 ),
             )
@@ -1964,7 +1980,7 @@ class Storage:
                 "UPDATE tick_audit SET executed=?,filters=? WHERE id=?",
                 (
                     int(filled) if filled is not None else row["executed"],
-                    json.dumps(detail), decision_id,
+                    json.dumps(detail, separators=(",", ":")), decision_id,
                 ),
             )
 

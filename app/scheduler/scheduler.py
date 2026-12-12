@@ -13,6 +13,7 @@ from app.scheduler.jobs import (
     equity_snapshot,
     llm_signal_pass,
     ml_learning_pass,
+    reconcile_order_fills,
     reconcile_portfolio,
     refresh_market_data,
 )
@@ -35,4 +36,5 @@ def build_scheduler() -> AsyncIOScheduler:
     scheduler.add_job(ml_learning_pass, CronTrigger(minute="12", hour="*/6"), id="ml_learning")
     scheduler.add_job(equity_snapshot, CronTrigger(minute="55"), id="equity_curve")
     scheduler.add_job(reconcile_portfolio, CronTrigger(minute="*/5"), id="portfolio_reconcile")
+    scheduler.add_job(reconcile_order_fills, CronTrigger(minute="*/5"), id="fill_reconcile")
     return scheduler

@@ -6,6 +6,7 @@ order-outcome-unknown protocol) use to escalate into the same halt mechanism.
 from __future__ import annotations
 
 import pytest
+from types import SimpleNamespace
 
 import app.trading.watchdog as watchdog
 
@@ -33,10 +34,38 @@ def test_emergency_halt_trigger_and_clear_roundtrip(monkeypatch):
     first_since = kv_state["emergency_halt"]["since"]
     watchdog.trigger_emergency_halt("a different reason")
     assert kv_state["emergency_halt"]["since"] == first_since
-
     watchdog._maybe_clear_emergency_halt()
     assert kv_state["emergency_halt"]["active"] is False
     assert "cleared_at" in kv_state["emergency_halt"]
+
+
+def test_watchdog_restarts_dead_inprocess_risk_worker(monkeypatch):
+    from app.trading import risk_loop
+
+    running_task = SimpleNamespace(done=lambda: False)
+    starts = []
+    monkeypatch.setattr(watchdog, "get_settings", lambda: SimpleNamespace(risk_loop_in_process_enabled=True))
+    monkeypatch.setattr(risk_loop, "_task", None)
+
+    def start():
+        starts.append(True)
+        monkeypatch.setattr(risk_loop, "_task", running_task)
+
+    monkeypatch.setattr(risk_loop, "start", start)
+
+    assert watchdog._restart_stopped_risk_loop() is True
+    assert starts == [True]
+
+
+def test_watchdog_does_not_start_inprocess_risk_worker_in_standalone_mode(monkeypatch):
+    from app.trading import risk_loop
+
+    starts = []
+    monkeypatch.setattr(watchdog, "get_settings", lambda: SimpleNamespace(risk_loop_in_process_enabled=False))
+    monkeypatch.setattr(risk_loop, "start", lambda: starts.append(True))
+
+    assert watchdog._restart_stopped_risk_loop() is False
+    assert starts == []
 
 
 def test_emergency_halt_trigger_with_order_outcome_unknown_level(monkeypatch):
@@ -200,7 +229,7 @@ async def test_verify_safe_to_resume_requires_stop_to_cover_position(monkeypatch
             return [{
                 "clientOrderId": coid, "symbol": "APTUSDT", "side": "SELL",
                 "type": "STOP_LOSS", "status": "NEW", "origQty": "33.43",
-                "executedQty": "0",
+                "executedQty": "0", "stopPrice": "0.8",
             }]
 
     monkeypatch.setattr(watchdog, "BinanceUSClient", lambda: _Client())
@@ -208,3 +237,44 @@ async def test_verify_safe_to_resume_requires_stop_to_cover_position(monkeypatch
 
     assert safe is True
     assert "verified readable" in detail
+
+
+@pytest.mark.asyncio
+async def test_verify_safe_to_resume_rejects_stop_on_wrong_symbol(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.exchange.filters import filters
+    from app.trading.protective_stops import stop_coid
+
+    async def _snapshot(mode):
+        return {"usdt_cash": "10", "total_usdt": "10", "all_balances": {"ADA": "1"}}
+
+    position = {"symbol": "ADAUSDT", "mode": "live", "qty": "1", "entry_ts": "t1"}
+    coid = stop_coid("pstop-", position["symbol"], position["entry_ts"])
+    monkeypatch.setattr("app.trading.portfolio.portfolio_snapshot", _snapshot)
+    monkeypatch.setattr(watchdog.storage, "all_positions", lambda: [position])
+    monkeypatch.setattr(filters, "_loaded", True)
+    monkeypatch.setattr(filters, "round_qty", lambda _symbol, quantity: quantity)
+    monkeypatch.setattr(
+        watchdog,
+        "get_settings",
+        lambda: SimpleNamespace(
+            exchange_native_stops_enabled=True,
+            exchange_stop_coid_prefix="pstop-",
+            exchange_stop_allowed=lambda _symbol: True,
+        ),
+    )
+
+    class _Client:
+        async def open_orders(self):
+            return [{
+                "clientOrderId": coid, "symbol": "BTCUSDT", "side": "SELL",
+                "type": "STOP_LOSS", "status": "NEW", "origQty": "1",
+                "executedQty": "0", "stopPrice": "0.9",
+            }]
+
+    monkeypatch.setattr(watchdog, "BinanceUSClient", lambda: _Client())
+    safe, detail = await watchdog._verify_safe_to_resume("live")
+
+    assert safe is False
+    assert "protective stop missing or inactive for ADAUSDT" in detail

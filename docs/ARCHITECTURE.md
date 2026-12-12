@@ -207,7 +207,16 @@ contact the exchange or establish the truth of the operator's attestation.
 | Final live-BUY gate | `_final_live_buy_safety_check` | the individual order |
 | Exits | risk loop (`evaluate_exits`) + optional exchange-native stops | — |
 
-No protection above blocks SELLs.
+BUY-specific halts do not block protective SELLs. An uncertain or quarantined
+position can block its own exits to prevent duplicate execution.
+
+Live risk exits are limited to the managed position and available balance; an
+unsellable balance shortfall is quarantined and recorded as unresolved rather
+than closed at an invented price. Unmatched stop-prefix orders are preserved
+for ownership review. A filled native stop is not booked when trade quantities,
+quote totals, or a single-asset commission cannot be verified; the affected
+position stays quarantined. Verified SELL recovery likewise requires a
+commission that can be valued and does not substitute a modeled fee.
 
 ## 7. Watchdog and health
 

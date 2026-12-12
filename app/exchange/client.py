@@ -518,6 +518,12 @@ class BinanceUSClient:
         quantity = financial_decimal(quantity, "stop quantity", positive=True)
         stop_price = financial_decimal(stop_price, "stop price", positive=True)
         financial_decimal(quantity * stop_price, "stop notional", positive=True)
+        if side is OrderSide.BUY and not self._settings.live_buys_enabled:
+            log.critical(
+                "LIVE BUY REJECTED by global kill switch coid=%s symbol=%s",
+                coid, symbol,
+            )
+            return order.model_copy(update={"status": OrderStatus.REJECTED})
         params: dict[str, Any] = {
             "symbol": symbol,
             "side": side.value,

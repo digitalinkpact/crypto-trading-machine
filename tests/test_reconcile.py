@@ -291,6 +291,31 @@ async def test_reconcile_books_unrecorded_verified_complete_sell(monkeypatch):
     assert recorded[0]["client_order_id"] == "sell-1"
 
 
+@pytest.mark.parametrize("commission", [None, {}, {"BNB": "0.01"}, {"USD": "0.01"}])
+async def test_reconcile_preserves_sell_with_unverifiable_fee(monkeypatch, commission):
+    position = {"symbol": "SOLUSDT", "mode": "live", "qty": 10.0,
+                "entry_price": 100.0, "entry_ts": "2026-01-01T00:00:00+00:00"}
+
+    async def snapshot(**_kwargs):
+        return {"all_balances": {"SOL": Decimal("0"), "USDT": Decimal("10")}, "holdings": []}
+
+    monkeypatch.setattr(reconcile_module, "portfolio_snapshot", snapshot)
+    monkeypatch.setattr(reconcile_module.storage, "all_positions", lambda: [position])
+    monkeypatch.setattr(reconcile_module.storage, "get_position", lambda *_a, **_kw: position)
+    monkeypatch.setattr(reconcile_module.storage, "verified_unrecorded_sell_intents_after", lambda **_kw: [{
+        "client_order_id": "sell-no-fee", "updated_at": "2026-01-01T00:01:00+00:00",
+        "trade_qty": "10", "trade_quote_qty": "1200", "commission": commission,
+    }])
+    recorded = []
+    monkeypatch.setattr(reconcile_module.storage, "record_live_fill", lambda **kwargs: recorded.append(kwargs))
+
+    result = await reconcile_positions(mode="live")
+
+    assert result["unresolved"] == 1
+    assert recorded == []
+    assert reconcile_module.storage.reconciliation_states("live")[0]["reason"] == "verified_sell_fill_recovery_failed"
+
+
 async def test_reconcile_books_verified_partial_sell_once_and_keeps_mismatch_unresolved(monkeypatch):
     position = {"symbol": "SOLUSDT", "mode": "live", "qty": 10.0, "entry_price": 100.0, "entry_ts": "2026-01-01T00:00:00+00:00"}
     async def _zero_snapshot(**_kwargs):

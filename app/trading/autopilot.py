@@ -1262,17 +1262,9 @@ class Autopilot:
                     avail = free_balances.get(base, Decimal("0"))
                 else:
                     avail = None
-                # Sell the real free balance, not the tracked book qty. min()
-                # alone only guarded against overselling when book > free; if
-                # free > book (drift from a missed pyramid-buy accumulation,
-                # a stale entry, etc.) the exit must still flatten the WHOLE
-                # real holding — otherwise the surplus is silently stranded
-                # with no further stop-loss/take-profit coverage forever.
-                # EXCEPT partial take-profit slices (TP1/TP2): those must sell
-                # only their slice so the remainder rides to the next rung.
-                # Overriding them with the full free balance flattens the whole
-                # position at TP1 and the ladder never reaches TP2/trailing.
-                if avail is not None and ex.reason in _PARTIAL_EXIT_REASONS:
+                if self.state.mode == "live" and avail is not None:
+                    sell_qty = min(ex.qty, avail, Decimal(str(current_position["qty"])))
+                elif avail is not None and ex.reason in _PARTIAL_EXIT_REASONS:
                     sell_qty = min(ex.qty, avail)
                 else:
                     if avail is not None and avail > ex.qty:
@@ -1284,10 +1276,19 @@ class Autopilot:
                     sell_qty = ex.qty if avail is None else avail
                 qty = filters.round_qty(ex.symbol, sell_qty)
                 if qty <= 0 or not filters.meets_min(ex.symbol, qty, price):
-                    # Nothing sellable (dust below min-notional, or the balance
-                    # is already gone). Close the stale book position so it stops
-                    # re-triggering the gate every tick instead of erroring forever.
-                    if avail is not None and avail < ex.qty:
+                    if self.state.mode == "live" and avail is not None and avail < ex.qty:
+                        quarantine_position(ex.symbol, "risk exit balance below exchange minimum")
+                        storage.mark_reconciliation_unresolved(
+                            mode="live", symbol=ex.symbol,
+                            reason="risk_exit_balance_below_exchange_minimum",
+                            position_qty=Decimal(str(current_position["qty"])),
+                            exchange_qty=total_balances.get(base),
+                            entry_ts=str(current_position.get("entry_ts") or ""),
+                            evidence={"free_qty": str(avail), "exit_qty": str(ex.qty)},
+                        )
+                        self._halt_entries_for_unverified_exit_inputs()
+                        failures.append({"stage": "risk_exit", "symbol": ex.symbol, "type": "UnresolvedDust"})
+                    elif avail is not None and avail < ex.qty:
                         log.warning(
                             "risk-exit %s: book qty=%s > free=%s and remainder "
                             "below min — closing stale position", ex.symbol, ex.qty, avail,
@@ -1417,7 +1418,14 @@ class Autopilot:
         # backstop and ratchet it up. No-op unless the canary flag covers a
         # symbol; isolated so a stop error never blocks risk exits.
         try:
-            await self.reconcile_protective_stops()
+            stop_summary = await self.reconcile_protective_stops()
+            failed_stops = stop_summary.get("failed", []) if isinstance(stop_summary, dict) else []
+            if failed_stops:
+                failures.append({
+                    "stage": "protective_stops",
+                    "type": "ReconciliationFailed",
+                    "symbols": failed_stops,
+                })
         except Exception as exc:  # noqa: BLE001
             log.exception("protective-stop reconcile failed: %s", exc)
             failures.append({"stage": "protective_stops", "type": type(exc).__name__})
@@ -3608,8 +3616,8 @@ class Autopilot:
 
     async def reconcile_protective_stops(self) -> dict:
         """Startup/periodic: ensure every ALLOWLISTED live position has its
-        backstop, ratchet it up with the trailing floor, and cancel orphaned
-        bot stops. No-op when disabled."""
+        backstop, ratchet it up with the trailing floor, and flag unmatched
+        stops for review. No-op when disabled."""
         s = get_settings()
         if not (bool(getattr(s, "exchange_native_stops_enabled", False)) and self.state.mode == "live"):
             return {"skipped": "disabled"}
@@ -3678,34 +3686,16 @@ class Autopilot:
             eff = await self._effective_software_stop_price(sym, entry_price)
             candidate = mgr.plan(sym, position_qty, eff, entry_ts)
             existing_stop = existing.get(candidate.coid)
-            if existing_stop:
-                original = financial_decimal(existing_stop.get("origQty"), "stop quantity", positive=True)
-                executed = financial_decimal(existing_stop.get("executedQty"), "stop executed quantity")
-                if executed > original:
-                    raise ValueError(f"contradictory stop quantities for {sym}")
-                qty = original - executed
-            else:
-                base_asset = sym.upper().removesuffix("USDT")
-                if base_asset not in free_balances:
-                    raise ValueError(f"missing free balance for {sym}")
-                free_qty = free_balances[base_asset]
-                qty = filters.round_qty(sym, min(position_qty, free_qty))
-                if qty < position_qty:
-                    log.warning(
-                        "protective stop qty capped to free balance %s position=%s free=%s stop_qty=%s",
-                        sym, position_qty, free_qty, qty,
-                    )
+            base_asset = sym.upper().removesuffix("USDT")
+            if base_asset not in _totals:
+                raise ValueError(f"missing total balance for {sym}")
+            qty = filters.round_qty(sym, min(position_qty, _totals[base_asset]))
             if qty <= 0:
-                log.critical("protective stop cannot cover any free balance for %s", sym)
-                try:
-                    from app.trading import watchdog
-                    watchdog.trigger_emergency_halt(
-                        f"protective stop has no free balance for {sym}",
-                        level="new_entries_blocked",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-                continue
+                raise ValueError(f"protective stop cannot cover any balance for {sym}")
+            if existing_stop is None:
+                free_qty = free_balances.get(base_asset)
+                if free_qty is None or free_qty < qty:
+                    raise ValueError(f"free balance cannot cover a complete protective stop for {sym}")
             desired[sym] = mgr.plan(sym, qty, eff, entry_ts)
             plans.append((sym, qty, eff, entry_ts))
         summary = await mgr.reconcile(desired, symbol=symbol)
@@ -4215,6 +4205,25 @@ class Autopilot:
                 ]
                 return False, "reconciliation_unresolved", detail
             try:
+                unresolved_intents = storage.unresolved_order_intents("live")
+            except Exception as exc:  # noqa: BLE001
+                detail["order_intent_state_error"] = type(exc).__name__
+                return False, "order_intent_state_unavailable", detail
+            if not isinstance(unresolved_intents, list):
+                detail["order_intent_state_error"] = "invalid_state_collection"
+                return False, "order_intent_state_unavailable", detail
+            if unresolved_intents:
+                detail["unresolved_order_intents"] = [
+                    {
+                        "symbol": item.get("symbol"),
+                        "side": item.get("side"),
+                        "status": item.get("status"),
+                    }
+                    for item in unresolved_intents[:20]
+                    if isinstance(item, dict)
+                ]
+                return False, "unresolved_order_intents", detail
+            try:
                 financial_decimal(self.state.starting_balance_usdt, "starting equity", positive=True)
             except ValueError:
                 return False, "baseline_unavailable", detail
@@ -4258,6 +4267,12 @@ class Autopilot:
                 or now - risk_heartbeat_at > max_risk_age
             ):
                 return False, "risk_loop_heartbeat_stale", detail
+            if bool(getattr(settings, "risk_loop_in_process_enabled", True)):
+                from app.trading import risk_loop
+
+                worker = risk_loop._task
+                if worker is None or worker.done():
+                    return False, "risk_loop_worker_unavailable", detail
             qty = financial_decimal(qty, "BUY quantity", positive=True)
             if not filters.is_listed(symbol):
                 return False, "exchange_filter_reject", detail

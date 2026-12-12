@@ -242,7 +242,13 @@ async def _verify_safe_to_resume(mode: str) -> tuple[bool, str]:
         from app.exchange.filters import filters
         from app.trading.protective_stops import stop_coid
 
-        open_by_coid = {str(order.get("clientOrderId", "")): order for order in orders}
+        open_by_position: dict[tuple[str, str], list[dict]] = {}
+        for order in orders:
+            key = (
+                str(order.get("symbol", "")).upper(),
+                str(order.get("clientOrderId", "")),
+            )
+            open_by_position.setdefault(key, []).append(order)
         total_balances = snap.get("all_balances", {})
         for position in storage.all_positions():
             symbol = str(position.get("symbol", "")).upper()
@@ -253,9 +259,15 @@ async def _verify_safe_to_resume(mode: str) -> tuple[bool, str]:
                 symbol,
                 str(position.get("entry_ts") or ""),
             )
-            order = open_by_coid.get(coid)
+            matching_orders = open_by_position.get((symbol, coid), [])
+            if not matching_orders:
+                return False, f"protective stop missing or inactive for {symbol}"
+            if len(matching_orders) > 1:
+                return False, f"protective stop duplicated for {symbol}"
+            order = matching_orders[0]
             if (
                 order is None
+                or str(order.get("symbol", "")).upper() != symbol
                 or str(order.get("side", "")).upper() != "SELL"
                 or str(order.get("type", "")).upper() != "STOP_LOSS"
                 or str(order.get("status", "")).upper() not in {"NEW", "PARTIALLY_FILLED"}
@@ -267,6 +279,7 @@ async def _verify_safe_to_resume(mode: str) -> tuple[bool, str]:
                 remaining = Decimal(str(order.get("origQty", "0"))) - Decimal(
                     str(order.get("executedQty", "0"))
                 )
+                stop_price = Decimal(str(order.get("stopPrice", "0")))
                 position_qty = Decimal(str(position.get("qty", "0")))
                 base_asset = symbol.removesuffix("USDT")
                 exchange_qty = Decimal(str(total_balances[base_asset]))
@@ -275,10 +288,26 @@ async def _verify_safe_to_resume(mode: str) -> tuple[bool, str]:
             except KeyError:
                 return False, f"exchange balance missing for {symbol}"
             required_qty = filters.round_qty(symbol, min(position_qty, exchange_qty))
+            if stop_price <= 0:
+                return False, f"protective stop price invalid for {symbol}"
             if remaining < required_qty:
                 return False, f"protective stop under-sized for {symbol}"
 
     return True, "balances/positions/open-orders all verified readable"
+
+
+def _restart_stopped_risk_loop() -> bool:
+    """Restart only the in-process worker; standalone mode belongs to systemd."""
+    if not getattr(get_settings(), "risk_loop_in_process_enabled", True):
+        return False
+    from app.trading import risk_loop
+
+    task = risk_loop._task
+    if task is not None and not task.done():
+        return False
+    risk_loop.start()
+    task = risk_loop._task
+    return task is not None and not task.done()
 
 
 async def _health_loop() -> None:
@@ -415,12 +444,14 @@ async def _health_loop() -> None:
             # positives from a single slow tick.
             try:
                 heartbeat = storage.kv_get("risk_loop_last_run")
+                risk_status = storage.kv_get("risk_loop_status")
+                iteration_ok = isinstance(risk_status, dict) and risk_status.get("success") is True
                 risk_loop_max_age = max(60, int(s.risk_manager_loop_seconds) * 6)
                 if heartbeat is None:
                     status["risk_loop_alive"] = False
                 else:
                     age = time.time() - float(heartbeat)
-                    status["risk_loop_alive"] = age <= risk_loop_max_age
+                    status["risk_loop_alive"] = age <= risk_loop_max_age and iteration_ok
                     status["risk_loop_age_s"] = round(age, 1)
                 if not status["risk_loop_alive"]:
                     log.warning(
@@ -428,6 +459,8 @@ async def _health_loop() -> None:
                         "(age=%ss, max=%ss) — stop-loss/take-profit protection may not "
                         "be running", status.get("risk_loop_age_s"), risk_loop_max_age,
                     )
+                    if _restart_stopped_risk_loop():
+                        status["actions"].append("restarted_risk_loop")
             except Exception as e:  # noqa: BLE001
                 log.exception("health check: risk-loop heartbeat check failed: %s", e)
                 status["risk_loop_alive"] = False

@@ -201,26 +201,21 @@ def _verified_unrecorded_sell_fills(
 def _exit_fee_usdt(fill: dict, symbol: str, fill_price: Decimal) -> float | None:
     commission = fill.get("commission")
     if not isinstance(commission, dict) or not commission:
-        log.warning("verified SELL commission unavailable for %s; using modeled fee", symbol)
-        return None
+        raise ValueError(f"verified SELL commission unavailable for {symbol}")
     fee = Decimal("0")
     base_asset = symbol.removesuffix("USDT")
     unpriced_asset = None
     for asset, amount in commission.items():
         quantity = financial_decimal(amount, "verified SELL commission")
         asset = str(asset).upper()
-        if asset in {"USDT", "USD"}:
+        if asset == "USDT":
             fee += quantity
         elif asset == base_asset:
             fee += quantity * fill_price
         elif quantity:
             unpriced_asset = asset
     if unpriced_asset:
-        log.warning(
-            "verified SELL commission asset %s cannot be valued for %s; using modeled fee",
-            unpriced_asset, symbol,
-        )
-        return None
+        raise ValueError(f"verified SELL commission asset {unpriced_asset} cannot be valued for {symbol}")
     return float(financial_decimal(fee, "verified SELL fee"))
 
 

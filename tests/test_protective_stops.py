@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +13,7 @@ from app.trading.protective_stops import (
     ProtectiveStopManager,
     StopPlan,
     backstop_price,
+    classify_open_orders,
     stop_coid,
 )
 from app.storage.db import managed_position_lock_name
@@ -44,6 +46,44 @@ def test_stop_coid_deterministic_prefixed_and_bounded():
     c = stop_coid("pstop-", "BTCUSDT", "2026-10-02T00:00:00+00:00")
     assert a == b and a != c
     assert a.startswith("pstop-") and len(a) <= 36
+
+
+def test_open_order_classifier_rejects_stop_with_wrong_symbol():
+    position = {"symbol": "ADAUSDT", "mode": "live", "qty": "1", "entry_ts": "t1"}
+    coid = stop_coid("pstop-", "ADAUSDT", "t1")
+    order = {
+        "clientOrderId": coid, "symbol": "BTCUSDT", "side": "SELL",
+        "type": "STOP_LOSS", "status": "NEW", "origQty": "1",
+    }
+    settings = SimpleNamespace(
+        exchange_native_stops_enabled=True,
+        exchange_stop_coid_prefix="pstop-",
+        exchange_stop_allowed=lambda _symbol: True,
+    )
+
+    _expected, unexpected, missing = classify_open_orders([order], [position], settings)
+
+    assert unexpected == [order]
+    assert missing == {coid}
+
+
+def test_open_order_classifier_rejects_nonpositive_stop_price():
+    position = {"symbol": "ADAUSDT", "mode": "live", "qty": "1", "entry_ts": "t1"}
+    coid = stop_coid("pstop-", "ADAUSDT", "t1")
+    order = {
+        "clientOrderId": coid, "symbol": "ADAUSDT", "side": "SELL",
+        "type": "STOP_LOSS", "status": "NEW", "origQty": "1", "stopPrice": "0",
+    }
+    settings = SimpleNamespace(
+        exchange_native_stops_enabled=True,
+        exchange_stop_coid_prefix="pstop-",
+        exchange_stop_allowed=lambda _symbol: True,
+    )
+
+    _expected, unexpected, missing = classify_open_orders([order], [position], settings)
+
+    assert unexpected == [order]
+    assert missing == {coid}
 
 
 def test_feasible_blocks_below_min_notional_and_bad_inputs():
@@ -141,7 +181,7 @@ async def test_ratchet_moves_up_only():
 
 
 @pytest.mark.asyncio
-async def test_reconcile_places_missing_keeps_existing_cancels_orphans_only_ours():
+async def test_reconcile_preserves_unmatched_prefix_order_for_review():
     fx = FakeExchange()
     m = _mgr(fx)
     # One existing bot stop for BTC, one ORPHAN bot stop for ETH, and a
@@ -160,10 +200,59 @@ async def test_reconcile_places_missing_keeps_existing_cancels_orphans_only_ours
 
     assert summary["kept"] == ["BTCUSDT"]
     assert summary["placed"] == ["SOLUSDT"]
-    assert eth_orphan in summary["canceled_orphans"]
-    # The non-bot order is untouched and the ETH orphan is gone.
+    assert eth_orphan in summary["failed"]
+    assert summary["canceled_orphans"] == []
     assert "user-manual-order-123" in fx.open
-    assert eth_orphan not in fx.open
+    assert eth_orphan in fx.open
+    assert eth_orphan not in fx.canceled
+
+
+@pytest.mark.asyncio
+async def test_reconcile_does_not_keep_matching_id_for_wrong_symbol():
+    fx = FakeExchange()
+    manager = _mgr(fx)
+    plan = manager.plan("ADAUSDT", Decimal("1"), Decimal("0.96"), "t1")
+    fx.inject_open("BTCUSDT", plan.coid, qty="1")
+
+    summary = await manager.reconcile({"ADAUSDT": plan})
+
+    assert summary["failed"] == ["ADAUSDT"]
+    assert summary["kept"] == []
+    assert len(fx.open) == 1
+
+
+@pytest.mark.parametrize("field,value", [("side", "BUY"), ("type", "LIMIT")])
+async def test_reconcile_preserves_mismatched_order_identity(field, value):
+    exchange = FakeExchange()
+    manager = _mgr(exchange)
+    plan = manager.plan("ADAUSDT", Decimal("1"), Decimal("0.96"), "t1")
+    exchange.inject_open("ADAUSDT", plan.coid, qty="1")
+    exchange.open[plan.coid][field] = value
+
+    summary = await manager.reconcile({"ADAUSDT": plan})
+
+    assert summary["failed"] == ["ADAUSDT"]
+    assert plan.coid in exchange.open
+    assert exchange.canceled == []
+
+
+@pytest.mark.asyncio
+async def test_reconcile_does_not_keep_undercovered_matching_stop():
+    fx = FakeExchange()
+    fx.seed_balance("ADA", "1")
+    manager = _mgr(fx)
+    partial = manager.plan("ADAUSDT", Decimal("0.5"), Decimal("0.96"), "t1")
+    await manager.place(partial)
+    full = manager.plan("ADAUSDT", Decimal("1"), Decimal("0.96"), "t1")
+
+    summary = await manager.reconcile({"ADAUSDT": full})
+
+    assert summary["placed"] == ["ADAUSDT"]
+    assert summary["failed"] == []
+    assert summary["kept"] == []
+    assert len(fx.open) == 1
+    (stop,) = fx.open.values()
+    assert Decimal(stop["origQty"]) == Decimal("1")
 
 
 # ── autopilot integration (flag-guarded) ─────────────────────────────────
@@ -560,6 +649,28 @@ async def test_reconcile_failure_engages_new_entry_halt(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_protective_stop_reconcile_failure_marks_risk_iteration_unhealthy(monkeypatch):
+    from app.trading.risk import ExitDecision
+
+    fake = FakeExchange()
+    fake.seed_balance("ADA", "1")
+    fake.fail_place = True
+    position = {
+        "symbol": "ADAUSDT", "mode": "live", "qty": "1",
+        "entry_price": "1", "entry_ts": "t-risk-stop",
+    }
+    ap, sells, _closes = _wire_risk_gates(
+        monkeypatch, fake, position=position, exits=[],
+    )
+
+    outcome = await ap._run_risk_gates()
+
+    assert not sells
+    assert outcome["success"] is False
+    assert any(error.get("stage") == "protective_stops" for error in outcome["errors"])
+
+
+@pytest.mark.asyncio
 async def test_vi_drift_check_passes_with_locked_balance(monkeypatch):
     import app.trading.reconcile as rec
     pos = {"symbol": "ADAUSDT", "mode": "live", "qty": 100, "entry_price": 1.0, "entry_ts": "t1"}
@@ -654,6 +765,31 @@ def test_canary_validator_requires_allowlist_when_enabled():
     assert s3.exchange_stop_allowed("BTCUSDT") is False
 
 
+@pytest.mark.parametrize("evidence", ["duplicate", "conflict", "incomplete", "quote_mismatch"])
+async def test_stop_fee_requires_complete_deduplicated_trade_evidence(evidence):
+    fake = FakeExchange()
+    coid = stop_coid("pstop-", "ADAUSDT", "t1")
+    trade = {
+        "id": 42, "orderId": 7777, "qty": "1", "price": "30",
+        "commission": "0.03", "commissionAsset": "USDT",
+    }
+    trades = [trade, dict(trade)]
+    if evidence == "conflict":
+        trades[1]["commission"] = "0.04"
+    if evidence == "incomplete":
+        trades = [dict(trade, qty="0.5")]
+    if evidence == "quote_mismatch":
+        trades = [dict(trade, price="29")]
+    fake.seed_fill(coid, "ADAUSDT", executed_qty="1", cum_quote="30", order_id=7777, trades=trades)
+
+    fill = await _mgr(fake).detect_fill("ADAUSDT", "t1")
+
+    if evidence == "duplicate":
+        assert fill["fee"] == Decimal("0.03")
+    else:
+        assert fill == {"status": "AMBIGUOUS"}
+
+
 @pytest.mark.asyncio
 async def test_detect_fill_uses_cumquote_not_zero_price_field():
     fake = FakeExchange()
@@ -686,8 +822,7 @@ async def test_detect_fill_models_fee_when_mytrades_fails():
     fake.seed_fill(coid, "ADAUSDT", executed_qty="2", cum_quote="60.0", order_id=7779)
     fill = await _mgr(fake).detect_fill("ADAUSDT", "t1")
     assert fill is not None
-    assert fill["fill_price"] == Decimal("30")
-    assert fill["fee"] is None and fill["fee_asset"] is None
+    assert fill["status"] == "AMBIGUOUS"
 
 
 @pytest.mark.asyncio
@@ -702,8 +837,7 @@ async def test_detect_fill_mixed_commission_assets_fall_back_to_modeled():
         ],
     )
     fill = await _mgr(fake).detect_fill("ADAUSDT", "t1")
-    assert fill is not None and fill["fill_price"] == Decimal("30")
-    assert fill["fee"] is None
+    assert fill == {"status": "AMBIGUOUS"}
 
 
 @pytest.mark.asyncio
@@ -780,8 +914,7 @@ async def test_detect_fill_models_fee_when_mytrades_fails():
     fake.seed_fill(coid, "ADAUSDT", executed_qty="2", cum_quote="60.0", order_id=7779)
     fill = await _mgr(fake).detect_fill("ADAUSDT", "t1")
     assert fill is not None
-    assert fill["fill_price"] == Decimal("30")
-    assert fill["fee"] is None and fill["fee_asset"] is None
+    assert fill["status"] == "AMBIGUOUS"
 
 
 @pytest.mark.asyncio
@@ -796,8 +929,7 @@ async def test_detect_fill_mixed_commission_assets_fall_back_to_modeled():
         ],
     )
     fill = await _mgr(fake).detect_fill("ADAUSDT", "t1")
-    assert fill is not None and fill["fill_price"] == Decimal("30")
-    assert fill["fee"] is None
+    assert fill == {"status": "AMBIGUOUS"}
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,7 @@ import logging
 import os
 import time
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +21,7 @@ from app.financial import exchange_asset_balance
 from app.storage.db import managed_position_lock_name
 from app.trading import autopilot as autopilot_module
 from app.trading import risk
+from app.trading import risk_loop
 from app.trading.autopilot import Autopilot
 from app.trading.execution_context import position_guards
 from app.trading.portfolio import portfolio_snapshot as real_portfolio_snapshot
@@ -74,6 +76,7 @@ def live(monkeypatch):
     """Autopilot in LIVE mode over isolated storage with a simulated exchange."""
     storage = autopilot_module.storage
     settings = _settings()
+    monkeypatch.setattr(risk_loop, "_task", SimpleNamespace(done=lambda: False))
     monkeypatch.setattr(autopilot_module, "get_settings", lambda: settings)
     ap = Autopilot()
     ap.state.mode = "live"
@@ -194,6 +197,30 @@ async def test_healthy_account_keeps_strict_snapshot_path_unchanged(live):
     assert outcome == {"success": True, "positions_evaluated": 1, "errors": []}
     assert not _halt_active(storage)
     assert live["exchange"].calls.count("account") == 1
+
+
+async def test_live_risk_exit_never_sells_untracked_surplus(live):
+    _open(live["storage"], "BTCUSDT", "0.5")
+    live["exchange"] = FakeExchange({"USDT": "1000", "BTC": "0.8"}, {"BTCUSDT": "90"})
+
+    await live["ap"]._run_risk_gates()
+
+    assert _sold(live) == {"BTCUSDT": Decimal("0.5")}
+
+
+async def test_live_risk_exit_does_not_invent_dust_close(live):
+    storage = live["storage"]
+    _open(storage, "BTCUSDT", "0.5")
+    live["exchange"] = FakeExchange({"USDT": "1000"}, {"BTCUSDT": "90"})
+
+    outcome = await live["ap"]._run_risk_gates()
+
+    assert _sold(live) == {}
+    assert storage.get_position("BTCUSDT", mode="live") is not None
+    assert storage.closed_trades(mode="live") == []
+    assert storage.reconciliation_states("live")[0]["reason"] == "risk_exit_balance_below_exchange_minimum"
+    assert any(error["type"] == "UnresolvedDust" for error in outcome["errors"])
+    assert _halt_active(storage)
 
 
 @pytest.mark.parametrize("bad_price", [RuntimeError("ticker down"), "NaN", "inf", "0", "-5"])

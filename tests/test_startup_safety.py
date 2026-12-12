@@ -142,7 +142,7 @@ async def test_startup_accepts_expected_protective_stops(monkeypatch):
         "app.exchange.BinanceUSClient.open_orders",
         lambda _self: _async_result([{
             "clientOrderId": coid, "symbol": "APTUSDT", "side": "SELL",
-            "type": "STOP_LOSS", "status": "NEW", "origQty": "33.43",
+            "type": "STOP_LOSS", "status": "NEW", "origQty": "33.43", "stopPrice": "0.8",
         }]),
     )
     halts = []

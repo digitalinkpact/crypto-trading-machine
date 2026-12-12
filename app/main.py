@@ -1,6 +1,7 @@
 """FastAPI entrypoint. Wires routes + APScheduler lifespan."""
 from __future__ import annotations
 
+import asyncio
 import fcntl
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
@@ -23,6 +24,30 @@ from app.trading.watchdog import start_health_monitor, stop_health_monitor
 from app.trading.startup import verify_before_trading
 
 log = get_logger(__name__)
+_REQUIRED_SCHEDULER_JOBS = frozenset({"autopilot", "portfolio_reconcile", "fill_reconcile"})
+
+
+def _validate_scheduler_jobs(scheduler) -> None:
+    job_ids = {job.id for job in scheduler.get_jobs()}
+    missing = _REQUIRED_SCHEDULER_JOBS - job_ids
+    if missing:
+        raise RuntimeError("required scheduler jobs are missing: " + ", ".join(sorted(missing)))
+
+
+async def _shutdown_scheduler(scheduler) -> None:
+    executors = getattr(scheduler, "_executors", {})
+    pending = {
+        future
+        for executor in executors.values()
+        for future in getattr(executor, "_pending_futures", ())
+        if not future.done()
+    }
+    scheduler.shutdown(wait=False)
+    await asyncio.sleep(0)
+    if pending:
+        _completed, unfinished = await asyncio.wait(pending, timeout=10)
+        if unfinished:
+            log.critical("scheduler shutdown left %d job(s) unfinished", len(unfinished))
 
 
 def _log_trading_mode(settings) -> None:
@@ -127,11 +152,12 @@ async def _app_lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         log.exception("paper account seed failed: %s", exc)
 
-    # Start the live price websocket cache (best-effort; falls back to REST).
     try:
-        live_prices.start()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("live price stream start failed: %s", exc)
+        scheduler = build_scheduler()
+        _validate_scheduler_jobs(scheduler)
+    except Exception:
+        log.exception("scheduler construction or validation failed")
+        raise
 
     # Independent risk-management loop (stop-loss/take-profit/trailing), fully
     # decoupled from the scheduler/strategy tick — see app/trading/risk_loop.py
@@ -141,26 +167,35 @@ async def _app_lifespan(app: FastAPI):
         risk_loop.start()
     except Exception as exc:  # noqa: BLE001
         log.exception("independent risk loop start failed: %s", exc)
+        raise
 
-    scheduler = None
     try:
-        scheduler = build_scheduler()
-        scheduler.start()
-        log.info("scheduler started; jobs=%s", [j.id for j in scheduler.get_jobs()])
+        # Start the live price websocket cache (best-effort; falls back to REST).
+        try:
+            live_prices.start()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("live price stream start failed: %s", exc)
+
+        try:
+            scheduler.start()
+            log.info("scheduler started; jobs=%s", [j.id for j in scheduler.get_jobs()])
+        except Exception as exc:  # noqa: BLE001
+            log.exception("scheduler start failed: %s", exc)
         start_health_monitor(scheduler)
-    except Exception as exc:  # noqa: BLE001
-        log.exception("scheduler start failed: %s", exc)
 
-    try:
-        await startup_report()
-    except Exception as exc:  # noqa: BLE001
-        log.exception("startup report failed: %s", exc)
+        try:
+            await startup_report()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("startup report failed: %s", exc)
 
-    await _log_price_diagnostic(settings)
-
-    try:
+        await _log_price_diagnostic(settings)
         yield
     finally:
+        if scheduler.running:
+            try:
+                scheduler.pause()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("scheduler pause failed: %s", exc)
         try:
             await stop_health_monitor()
         except Exception as exc:  # noqa: BLE001
@@ -173,9 +208,9 @@ async def _app_lifespan(app: FastAPI):
             await live_prices.stop()
         except Exception as exc:  # noqa: BLE001
             log.warning("live price stream stop failed: %s", exc)
-        if scheduler is not None and scheduler.running:
+        if scheduler.running:
             try:
-                scheduler.shutdown(wait=False)
+                await _shutdown_scheduler(scheduler)
                 log.info("scheduler stopped")
             except Exception as exc:  # noqa: BLE001
                 log.warning("scheduler shutdown failed: %s", exc)

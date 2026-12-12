@@ -71,14 +71,19 @@ def summarize_trades(trades: list[dict], order_id: Any) -> dict:
     qty = Decimal("0")
     quote = Decimal("0")
     commission: dict[str, Decimal] = {}
+    verified_fills: list[dict[str, Any]] = []
     if not isinstance(trades, list):
         raise ValueError("invalid exchange trade list")
     for trade in trades:
         if not isinstance(trade, dict):
             raise ValueError("invalid exchange trade")
-        if trade.get("orderId") is not None and str(trade.get("orderId")) != str(order_id):
+        if trade.get("orderId") is None:
+            raise ValueError("exchange trade has no order ID")
+        if str(trade.get("orderId")) != str(order_id):
             continue
         trade_id = trade.get("id")
+        if trade_id is None and trade.get("time") is None:
+            raise ValueError("exchange trade lacks trade ID and timestamp")
         key = trade_id if trade_id is not None else (trade.get("time"), trade.get("qty"), trade.get("price"))
         if key in seen:
             if seen[key] != trade:
@@ -94,13 +99,27 @@ def summarize_trades(trades: list[dict], order_id: Any) -> dict:
             if "quoteQty" in trade else financial_decimal(trade_qty * price, "trade quote", positive=True)
         )
         quote += trade_quote
-        asset = str(trade.get("commissionAsset") or "?")
-        commission[asset] = commission.get(asset, Decimal("0")) + _dec(trade.get("commission"))
+        asset = trade.get("commissionAsset")
+        if not isinstance(asset, str) or not asset or asset != asset.strip().upper():
+            raise ValueError("exchange trade commission asset is missing or invalid")
+        trade_commission = _dec(trade.get("commission"))
+        commission[asset] = commission.get(asset, Decimal("0")) + trade_commission
+        verified_fills.append({
+            "trade_id": str(trade_id) if trade_id is not None else None,
+            "order_id": str(order_id),
+            "time": trade.get("time"),
+            "qty": str(trade_qty),
+            "price": str(price),
+            "quote_qty": str(trade_quote),
+            "commission": str(trade_commission),
+            "commission_asset": asset,
+        })
         financial_decimal(qty, "total trade quantity", positive=True)
         financial_decimal(quote, "total trade quote", positive=True)
         financial_decimal(commission[asset], "total trade commission")
     return {"count": len(seen), "qty": qty, "quote": quote,
-            "commission": {asset: str(amount) for asset, amount in commission.items()}}
+            "commission": {asset: str(amount) for asset, amount in commission.items()},
+            "fills": verified_fills}
 
 
 def _candidates(mode: str, *, orders_lookback: timedelta, limit: int) -> list[dict]:
@@ -169,6 +188,28 @@ async def reconcile_order(candidate: dict, client, *, now: Optional[datetime] = 
         storage.upsert_fill_reconciliation(row)
         return row
 
+    if (
+        str(raw.get("symbol", "")).upper() != str(symbol).upper()
+        or raw.get("clientOrderId") != coid
+        or str(candidate.get("side") or "").upper() not in {"BUY", "SELL"}
+        or str(raw.get("side") or "").upper() != str(candidate.get("side") or "").upper()
+    ):
+        row.update(
+            stage="UNVERIFIED",
+            discrepancy="order_identity_mismatch",
+            detail={**row["detail"], "reason": "exchange order identity does not match intent"},
+        )
+        storage.upsert_fill_reconciliation(row)
+        return row
+    if raw.get("orderId") is None:
+        row.update(
+            stage="UNVERIFIED",
+            discrepancy="exchange_order_id_missing",
+            detail={**row["detail"], "reason": "exchange order ID is missing"},
+        )
+        storage.upsert_fill_reconciliation(row)
+        return row
+
     status = str(raw.get("status") or "").upper()
     order_id = raw.get("orderId")
     try:
@@ -186,8 +227,11 @@ async def reconcile_order(candidate: dict, client, *, now: Optional[datetime] = 
                    detail={**row["detail"], "reason": "invalid exchange execution quantity"})
         storage.upsert_fill_reconciliation(row)
         return row
-    row.update(exchange_order_id=str(order_id) if order_id is not None else None,
-               exchange_status=status, executed_qty=str(executed))
+    row.update(
+        exchange_order_id=str(order_id), exchange_status=status, executed_qty=str(executed),
+        detail={**row["detail"], "exchange_order_time": raw.get("time"),
+                "exchange_update_time": raw.get("updateTime")},
+    )
 
     trades_ok = True
     if executed > 0:
@@ -209,8 +253,20 @@ async def reconcile_order(candidate: dict, client, *, now: Optional[datetime] = 
             storage.upsert_fill_reconciliation(row)
             return row
         row.update(trade_qty=str(summary["qty"]), trade_quote_qty=str(summary["quote"]),
-                   trade_count=summary["count"], commission=summary["commission"])
+                   trade_count=summary["count"], commission=summary["commission"],
+                   detail={**row["detail"], "exchange_trades": summary["fills"]})
         trades_ok = trades_ok and abs(summary["qty"] - executed) <= QTY_TOLERANCE
+        if "cummulativeQuoteQty" in raw:
+            try:
+                order_quote = financial_decimal(raw["cummulativeQuoteQty"], "order quote", positive=True)
+            except ValueError:
+                row.update(stage="UNVERIFIED", discrepancy="invalid_exchange_quote")
+                storage.upsert_fill_reconciliation(row)
+                return row
+            if trades_ok and abs(summary["quote"] - order_quote) > QTY_TOLERANCE:
+                row.update(stage="UNVERIFIED", discrepancy="exchange_quote_mismatch")
+                storage.upsert_fill_reconciliation(row)
+                return row
 
     if status == "REJECTED":
         stage = "EXCHANGE_REJECTED"
