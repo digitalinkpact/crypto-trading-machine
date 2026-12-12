@@ -481,6 +481,12 @@ def check_backup(gate: Gate, backup_dir: Path, control_file: Path, target: str) 
         "$BK/backup.log does not show BACKUP OK with exactly one sha256 line",
     ):
         return
+    integrity = [line.strip() for line in lines if line.strip().startswith("destination_integrity:")]
+    gate.result(
+        integrity == ["destination_integrity: ok"],
+        "backup utility recorded destination integrity ok",
+        "$BK/backup.log does not show exactly one destination_integrity: ok",
+    )
     actual = _sha256(backup)
     gate.result(actual == shas[0], "backup SHA-256 matches the utility's record",
                 "backup SHA-256 does not match the utility's record")

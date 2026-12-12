@@ -72,6 +72,7 @@ def _run_watchdog(
     db_exists: bool = True,
     restart_result: int = 0,
     restart_state_content: str | None = None,
+    control_state_content: str | None = None,
 ) -> tuple[subprocess.CompletedProcess, Path, Path]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     data_dir = tmp_path / "live-data"
@@ -118,7 +119,9 @@ exit "${FAKE_HEALTH_OK:-0}"
     restart_state = tmp_path / "watchdog-last-restart"
     control_state = tmp_path / "watchdog-control"
     if not control_state.exists():
-        control_state.write_text("allowed-v1\n", encoding="utf-8")
+        control_state.write_text(control_state_content or "allowed-v1\n", encoding="utf-8")
+    elif control_state_content is not None:
+        control_state.write_text(control_state_content, encoding="utf-8")
     if restart_state_content is not None:
         restart_state.write_text(restart_state_content, encoding="utf-8")
     env = {
@@ -239,7 +242,7 @@ def test_invalid_restart_cooldown_state_fails_closed(tmp_path):
     assert _restart_calls(restart_log) == []
 
 
-def test_failed_service_is_restarted_but_inactive_and_ambiguous_are_not(tmp_path):
+def test_failed_and_unexpectedly_inactive_services_restart_but_ambiguous_do_not(tmp_path):
     failed, failed_log, _ = _run_watchdog(
         tmp_path / "failed", service_state="failed", db_exists=False,
     )
@@ -251,13 +254,24 @@ def test_failed_service_is_restarted_but_inactive_and_ambiguous_are_not(tmp_path
     )
 
     assert inactive.returncode == 0
-    assert _restart_calls(inactive_log) == []
+    assert _restart_calls(inactive_log) == ["restart crypto-bot.service"]
     assert "SERVICE_INACTIVE" in inactive.stdout + inactive.stderr
     assert failed.returncode == 0
     assert _restart_calls(failed_log) == ["restart crypto-bot.service"]
     assert ambiguous.returncode == 0
     assert "SERVICE_STATE_AMBIGUOUS" in ambiguous.stdout + ambiguous.stderr
     assert _restart_calls(ambiguous_log) == []
+
+
+def test_inactive_service_is_not_restarted_after_durable_operator_stop(tmp_path):
+    result, restart_log, _ = _run_watchdog(
+        tmp_path, service_state="inactive", db_exists=False,
+        control_state_content="stopped-v1\n",
+    )
+
+    assert result.returncode == 0
+    assert "WATCHDOG_STATUS=OPERATOR_STOP" in result.stdout + result.stderr
+    assert _restart_calls(restart_log) == []
 
 
 def test_missing_database_and_hold_without_buy_do_not_restart(tmp_path):

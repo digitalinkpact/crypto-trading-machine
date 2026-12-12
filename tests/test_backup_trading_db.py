@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+import os
+import urllib.parse
+from contextlib import contextmanager
 
 import pytest
+from scripts import check_live_buy_readiness as readiness
 
 from scripts.backup_trading_db import (
     BackupError,
@@ -14,6 +18,66 @@ from scripts.backup_trading_db import (
     validate_destination,
     run_supervised_backup,
 )
+
+
+@pytest.mark.parametrize("method", [backup_database, run_supervised_backup])
+@pytest.mark.parametrize("alias", ["source", "hardlink", "wal", "shm", "journal"])
+def test_backup_refuses_source_or_sidecar_destination(tmp_path, method, alias):
+    source = tmp_path / "trading.db"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE kv(key TEXT)")
+        connection.execute("INSERT INTO kv VALUES ('preserved')")
+    if alias == "source":
+        destination = source
+    elif alias == "hardlink":
+        destination = tmp_path / "alias.db"
+        os.link(source, destination)
+    else:
+        destination = tmp_path / f"trading.db-{alias}"
+    before = source.read_bytes()
+    with pytest.raises(BackupError, match="aliases"):
+        method(source, destination)
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("method", [backup_database, run_supervised_backup])
+def test_backup_refuses_temporary_file_alias_and_preserves_existing_file(tmp_path, method):
+    source = tmp_path / "source.db.tmp"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE kv(key TEXT)")
+    before = source.read_bytes()
+    with pytest.raises(BackupError, match="aliases"):
+        method(source, tmp_path / "source.db")
+    assert source.read_bytes() == before
+
+    destination = tmp_path / "backup.db"
+    temporary = tmp_path / "backup.db.tmp"
+    temporary.write_bytes(b"operator data")
+    with pytest.raises(BackupError, match="already exists"):
+        method(source, destination)
+    assert temporary.read_bytes() == b"operator data"
+
+
+def test_backup_does_not_overwrite_temporary_file_created_during_snapshot(tmp_path, monkeypatch):
+    import scripts.backup_trading_db as backup_module
+
+    source, destination = tmp_path / "source.db", tmp_path / "backup.db"
+    with sqlite3.connect(source) as connection:
+        connection.execute("CREATE TABLE kv(key TEXT)")
+    temporary = tmp_path / "backup.db.tmp"
+    snapshot = backup_module._snapshot_connection
+
+    @contextmanager
+    def competing_snapshot(*args, **kwargs):
+        with snapshot(*args, **kwargs) as result:
+            temporary.write_bytes(b"operator data")
+            yield result
+
+    monkeypatch.setattr(backup_module, "_snapshot_connection", competing_snapshot)
+    with pytest.raises(FileExistsError):
+        backup_database(source, destination)
+    assert temporary.read_bytes() == b"operator data"
+    assert not destination.exists()
 
 
 def test_backup_database_creates_verified_atomic_destination(tmp_path):
@@ -47,6 +111,60 @@ def test_backup_database_creates_verified_atomic_destination(tmp_path):
         "kv": 1,
     }
     assert (tmp_path / "backup.db.tmp").exists() is False
+
+
+def test_backup_does_not_promote_database_substituted_during_source_open(monkeypatch, tmp_path):
+    original_directory = tmp_path / "live"
+    replacement_directory = tmp_path / "replacement"
+    held_directory = tmp_path / "original-held"
+    displaced_directory = tmp_path / "replacement-held"
+    original_directory.mkdir()
+    replacement_directory.mkdir()
+    source = original_directory / "trading.db"
+    replacement = replacement_directory / "trading.db"
+    destination = tmp_path / "backup.db"
+    for path, marker in ((source, "validated"), (replacement, "substituted")):
+        with sqlite3.connect(path) as connection:
+            connection.executescript(
+                "CREATE TABLE positions(symbol TEXT);"
+                "CREATE TABLE orders(id INTEGER PRIMARY KEY);"
+                "CREATE TABLE order_intents(id INTEGER PRIMARY KEY);"
+                "CREATE TABLE closed_trades(id INTEGER PRIMARY KEY);"
+                "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT);"
+            )
+            connection.execute("INSERT INTO kv VALUES('source',?)", (marker,))
+    original_identity = os.stat(source).st_ino
+    replacement_identity = os.stat(replacement).st_ino
+    real_connect = readiness._SQLITE_CONNECT
+    opened_identity = None
+    sqlite_target_identity = None
+    substituted = False
+
+    def swap_during_connect(target, *args, **kwargs):
+        nonlocal opened_identity, sqlite_target_identity, substituted
+        if not substituted:
+            substituted = True
+            os.rename(original_directory, held_directory)
+            os.rename(replacement_directory, original_directory)
+            opened_identity = os.stat(source).st_ino
+            target_path = urllib.parse.unquote(urllib.parse.urlsplit(str(target)).path)
+            sqlite_target_identity = os.stat(target_path).st_ino
+            connection = real_connect(target, *args, **kwargs)
+            os.rename(original_directory, displaced_directory)
+            os.rename(held_directory, original_directory)
+            return connection
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr("scripts.backup_trading_db.sqlite3.connect", swap_during_connect)
+
+    result = backup_database(source, destination, timeout=5, max_seconds=30)
+
+    with sqlite3.connect(destination) as backup:
+        copied_marker = backup.execute("SELECT value FROM kv WHERE key='source'").fetchone()[0]
+    assert result["status"] == "OK"
+    assert copied_marker == "validated"
+    assert opened_identity == replacement_identity
+    assert sqlite_target_identity == original_identity
 
 
 @pytest.mark.parametrize("reject_backup_scan", [False, True])

@@ -10,7 +10,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+
+from scripts.check_live_buy_readiness import _SnapshotUnavailable, _snapshot_connection
 
 
 _KV_KEYS = (
@@ -43,14 +44,11 @@ def effective_database_path(env_file: str | None = None) -> Path:
 
 
 def read_watchdog_snapshot(database_path: Path) -> dict[str, Any]:
-    path = database_path.resolve(strict=True)
-    if not path.is_file():
-        raise WatchdogStateUnavailable("database path is not a regular file")
-    uri = f"file:{quote(str(path))}?mode=ro"
     try:
-        connection = sqlite3.connect(uri, uri=True, timeout=2)
-        connection.row_factory = sqlite3.Row
-        try:
+        with _snapshot_connection(database_path) as (connection, _path):
+            connection.row_factory = sqlite3.Row
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
             connection.execute("PRAGMA query_only=ON")
             tables = {
                 row["name"] for row in connection.execute(
@@ -80,9 +78,7 @@ def read_watchdog_snapshot(database_path: Path) -> dict[str, Any]:
                     "payload": json.loads(row["payload"]),
                 }
             return {"kv": kv, "latest_tick": latest_tick}
-        finally:
-            connection.close()
-    except (sqlite3.Error, OSError, json.JSONDecodeError, TypeError) as exc:
+    except (_SnapshotUnavailable, sqlite3.Error, OSError, json.JSONDecodeError, TypeError) as exc:
         raise WatchdogStateUnavailable(type(exc).__name__) from exc
 
 

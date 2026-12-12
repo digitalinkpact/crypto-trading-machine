@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import urllib.parse
 import stat
 import subprocess
 import sys
@@ -477,7 +478,7 @@ async def test_expected_protective_stop_is_required_when_native_stops_enabled(
     position = snapshot["live_positions"][0]
     orders = [{
         "symbol": "BTCUSDT", "side": "SELL", "type": "STOP_LOSS", "status": "NEW",
-        "origQty": "0.01",
+        "origQty": "0.01", "stopPrice": "1",
         "clientOrderId": stop_coid("pstop-", "BTCUSDT", str(position["entry_ts"])),
     }] if stop_present else []
     settings = _settings(
@@ -489,6 +490,26 @@ async def test_expected_protective_stop_is_required_when_native_stops_enabled(
     assert _status(report)["open_orders"] == expected
     if not stop_present:
         assert "protective stop" in _detail(report, "open_orders")
+
+
+async def test_undercovered_protective_stop_blocks_live_buy_readiness(db):
+    from app.trading.protective_stops import stop_coid
+
+    snapshot, _ = read_only_state_snapshot(db[1])
+    position = snapshot["live_positions"][0]
+    order = {
+        "symbol": "BTCUSDT", "side": "SELL", "type": "STOP_LOSS", "status": "NEW",
+        "origQty": "0.005", "executedQty": "0", "stopPrice": "1",
+        "clientOrderId": stop_coid("pstop-", "BTCUSDT", str(position["entry_ts"])),
+    }
+    settings = _settings(
+        exchange_native_stops_enabled=True, exchange_native_stops_canary_symbols="BTCUSDT"
+    )
+
+    report = await _report(db[1], settings=settings, client=FakeClient(open_orders=[order]))
+
+    assert _status(report)["open_orders"] == BLOCKED
+    assert "protective stop" in _detail(report, "open_orders")
 
 
 @pytest.mark.parametrize("failure", ["account", "orders", "malformed"])
@@ -961,7 +982,12 @@ async def test_live_database_is_never_integrity_scanned(monkeypatch, db):
 
     def recording_connect(target, *args, **kwargs):
         connection = connect(target, *args, **kwargs)
-        connection.set_trace_callback(lambda statement: seen.append((str(target), statement)))
+        if str(target).startswith("file:"):
+            opened = os.stat(urllib.parse.unquote(urllib.parse.urlsplit(str(target)).path))
+            label = (opened.st_dev, opened.st_ino)  # the inode SQLite actually holds
+        else:
+            label = str(target)
+        connection.set_trace_callback(lambda statement: seen.append((label, statement)))
         return connection
 
     monkeypatch.setattr(readiness.sqlite3, "connect", recording_connect)
@@ -975,8 +1001,9 @@ async def test_live_database_is_never_integrity_scanned(monkeypatch, db):
     seen.clear()
     with_backup = await _report(path, integrity_db=backup)
     scans = [target for target, statement in seen if "quick_check" in statement]
-    assert scans and all(str(backup.name) in target for target in scans)
-    assert str(path) not in " ".join(scans)
+    backup_stat, live_stat = os.stat(backup), os.stat(path)
+    assert scans and all(target == (backup_stat.st_dev, backup_stat.st_ino) for target in scans)
+    assert (live_stat.st_dev, live_stat.st_ino) not in scans
     assert with_backup.authorization == READY
 
 
@@ -1083,7 +1110,6 @@ def test_backup_with_other_schema_version_is_rejected(tmp_path, db):
     assert rows is None and "user_version" in error
 
 
-@pytest.mark.xfail(strict=True, reason="SQLite reopens a pathname rather than the validated descriptor")
 @pytest.mark.parametrize("redirect", ["directory", "symlink", "inode"])
 def test_backup_scan_does_not_open_a_substituted_live_database(monkeypatch, tmp_path, redirect):
     backup_dir, live_dir = tmp_path / "backup", tmp_path / "live"
@@ -1130,6 +1156,30 @@ def test_backup_scan_does_not_open_a_substituted_live_database(monkeypatch, tmp_
     result = readiness.read_integrity_check(live, backup, 1)
 
     assert "live" not in opened_sources, f"SQLite opened the substituted live database; result={result!r}"
+
+
+def test_integrity_scan_fails_closed_when_sqlite_cannot_pin_a_descriptor(monkeypatch, db):
+    backup = _integrity_backup(db[1].parent, "pin.db")
+    monkeypatch.setattr(readiness, "_descriptor_binding_error", lambda: "SQLite reopened the pathname")
+    monkeypatch.setattr(readiness.sqlite3, "connect", lambda *a, **k: pytest.fail("must not connect by name"))
+
+    rows, error, _ = readiness.read_integrity_check(db[1], backup, 1)
+
+    assert rows is None and "cannot pin" in error
+
+
+def test_integrity_scan_is_read_only_and_leaks_no_descriptors(db):
+    backup = _integrity_backup(db[1].parent, "ro.db")
+    before = (backup.read_bytes(), os.stat(backup).st_mtime_ns)
+    open_fds = len(os.listdir("/proc/self/fd"))
+
+    for _ in range(3):
+        assert readiness.read_integrity_check(db[1], backup, 1)[:2] == (["ok"], None)
+    assert readiness.read_integrity_check(db[1], db[1].parent / "missing.db", 1)[0] is None
+
+    assert (backup.read_bytes(), os.stat(backup).st_mtime_ns) == before
+    assert not [p for p in backup.parent.iterdir() if p.name.startswith("ro.db-")]
+    assert len(os.listdir("/proc/self/fd")) == open_fds
 
 
 async def test_ready_detail_does_not_claim_live_consistency(db):
@@ -1403,6 +1453,98 @@ def test_readiness_detects_wal_created_during_immutable_read(monkeypatch, tmp_pa
 
     assert snapshot is None
     assert "changed during inspection" in error
+
+
+def test_snapshot_connection_rejects_database_swapped_during_sqlite_open(monkeypatch, tmp_path):
+    original_directory = tmp_path / "live"
+    replacement_directory = tmp_path / "replacement"
+    held_directory = tmp_path / "original-held"
+    displaced_directory = tmp_path / "replacement-held"
+    original_directory.mkdir()
+    replacement_directory.mkdir()
+    db_path = original_directory / "trading.db"
+    replacement_path = replacement_directory / "trading.db"
+    for path, marker in ((db_path, "validated"), (replacement_path, "substituted")):
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("CREATE TABLE marker(value TEXT)")
+            connection.execute("INSERT INTO marker VALUES (?)", (marker,))
+            connection.commit()
+    replacement_identity = os.stat(replacement_path).st_ino
+    original_identity = os.stat(db_path).st_ino
+    original_connect = readiness._SQLITE_CONNECT
+    opened_identity = None
+    sqlite_target_identity = None
+
+    def swap_during_connect(target, *args, **kwargs):
+        nonlocal opened_identity, sqlite_target_identity
+        os.rename(original_directory, held_directory)
+        os.rename(replacement_directory, original_directory)
+        opened_identity = os.stat(db_path).st_ino
+        target_path = urllib.parse.unquote(urllib.parse.urlsplit(str(target)).path)
+        sqlite_target_identity = os.stat(target_path).st_ino
+        connection = original_connect(target, *args, **kwargs)
+        os.rename(original_directory, displaced_directory)
+        os.rename(held_directory, original_directory)
+        return connection
+
+    monkeypatch.setattr(readiness.sqlite3, "connect", swap_during_connect)
+
+    with readiness._snapshot_connection(db_path) as (connection, _):
+        observed = connection.execute("SELECT value FROM marker").fetchone()[0]
+
+    assert opened_identity == replacement_identity
+    assert sqlite_target_identity == original_identity
+    assert observed == "validated"
+
+
+def test_wal_snapshot_connection_rejects_database_swapped_during_sqlite_open(monkeypatch, tmp_path):
+    original_directory = tmp_path / "live"
+    replacement_directory = tmp_path / "replacement"
+    held_directory = tmp_path / "original-held"
+    displaced_directory = tmp_path / "replacement-held"
+    original_directory.mkdir()
+    replacement_directory.mkdir()
+    db_path = original_directory / "trading.db"
+    replacement_path = replacement_directory / "trading.db"
+    anchors = []
+    for path, marker in ((db_path, "validated"), (replacement_path, "substituted")):
+        anchor = sqlite3.connect(path, isolation_level=None)
+        anchor.execute("PRAGMA journal_mode=WAL")
+        anchor.execute("PRAGMA wal_autocheckpoint=0")
+        anchor.execute("CREATE TABLE marker(value TEXT)")
+        anchor.execute("INSERT INTO marker VALUES (?)", (marker,))
+        anchors.append(anchor)
+    replacement_identity = os.stat(replacement_path).st_ino
+    original_identity = os.stat(db_path).st_ino
+    assert Path(f"{db_path}-wal").exists() and Path(f"{db_path}-shm").exists()
+    assert Path(f"{replacement_path}-wal").exists() and Path(f"{replacement_path}-shm").exists()
+    original_connect = readiness._SQLITE_CONNECT
+    opened_identity = None
+    sqlite_target_identity = None
+
+    def swap_during_connect(target, *args, **kwargs):
+        nonlocal opened_identity, sqlite_target_identity
+        os.rename(original_directory, held_directory)
+        os.rename(replacement_directory, original_directory)
+        opened_identity = os.stat(db_path).st_ino
+        target_path = urllib.parse.unquote(urllib.parse.urlsplit(str(target)).path)
+        sqlite_target_identity = os.stat(target_path).st_ino
+        connection = original_connect(target, *args, **kwargs)
+        os.rename(original_directory, displaced_directory)
+        os.rename(held_directory, original_directory)
+        return connection
+
+    monkeypatch.setattr(readiness.sqlite3, "connect", swap_during_connect)
+    try:
+        with readiness._snapshot_connection(db_path) as (connection, _):
+            observed = connection.execute("SELECT value FROM marker").fetchone()[0]
+    finally:
+        for anchor in anchors:
+            anchor.close()
+
+    assert opened_identity == replacement_identity
+    assert sqlite_target_identity == original_identity
+    assert observed == "validated"
 
 
 def test_readiness_module_import_does_not_initialize_storage():

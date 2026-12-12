@@ -20,6 +20,12 @@ import uuid
 from pathlib import Path
 from typing import Iterable
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.check_live_buy_readiness import _SnapshotUnavailable, _snapshot_connection
+
 VERIFY_TABLES = ("positions", "orders", "order_intents", "closed_trades", "kv")
 
 
@@ -33,6 +39,18 @@ class BackupTimeout(BackupError):
 
 class BackupStalled(BackupError):
     pass
+
+
+def _validate_backup_paths(source: Path, destination: Path, temporary: Path | None = None) -> None:
+    protected = [source, *(Path(f"{source}{suffix}") for suffix in ("-wal", "-shm", "-journal"))]
+    for candidate in (destination, temporary):
+        if candidate is None:
+            continue
+        for path in protected:
+            if candidate.resolve() == path.resolve() or (
+                candidate.exists() and path.exists() and os.path.samefile(candidate, path)
+            ):
+                raise BackupError("backup destination or temporary file aliases the source database or sidecar")
 
 
 class _BackupProgress:
@@ -215,9 +233,11 @@ def backup_database(
     destination = destination.resolve()
     if not source.is_file():
         raise BackupError(f"source database not found: {source}")
-    destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".tmp")
-    temporary.unlink(missing_ok=True)
+    _validate_backup_paths(source, destination, temporary)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if temporary.exists() or temporary.is_symlink():
+        raise BackupError(f"backup temporary file already exists: {temporary}")
 
     started = time.monotonic()
     capacity = validate_destination(source, destination, require_dedicated_mount=require_dedicated_mount)
@@ -230,42 +250,49 @@ def backup_database(
 
     source_connection = None
     destination_connection = None
+    temporary_created = False
     try:
-        source_connection = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=timeout)
-        destination_connection = sqlite3.connect(str(temporary), timeout=timeout)
-        if time.monotonic() >= tracker.deadline:
-            raise BackupTimeout("backup deadline reached before SQLite backup started")
-        source_connection.backup(destination_connection, pages=pages, progress=progress, sleep=sleep)
-        tracker.check_deadline()
-        if time.monotonic() >= tracker.deadline:
-            raise BackupTimeout(
-                f"backup deadline reached after SQLite backup call; "
-                f"diagnostics={tracker.snapshot()}"
+        with _snapshot_connection(source, timeout=timeout) as (source_connection, _):
+            fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            temporary_created = True
+            os.close(fd)
+            destination_connection = sqlite3.connect(str(temporary), timeout=timeout)
+            if time.monotonic() >= tracker.deadline:
+                raise BackupTimeout("backup deadline reached before SQLite backup started")
+            source_connection.backup(destination_connection, pages=pages, progress=progress, sleep=sleep)
+            tracker.check_deadline()
+            if time.monotonic() >= tracker.deadline:
+                raise BackupTimeout(
+                    f"backup deadline reached after SQLite backup call; "
+                    f"diagnostics={tracker.snapshot()}"
+                )
+            destination_connection.close()
+            destination_connection = None
+            destination_connection = sqlite3.connect(
+                f"file:{temporary}?mode=ro", uri=True, timeout=timeout
             )
-        destination_connection.close()
-        destination_connection = None
-        source_connection.close()
+
+            if time.monotonic() >= tracker.deadline:
+                raise BackupTimeout(
+                    f"backup deadline reached before integrity verification; "
+                    f"diagnostics={tracker.snapshot()}"
+                )
+            destination_integrity = str(
+                destination_connection.execute("PRAGMA quick_check(1)").fetchone()[0]
+            )
+            if destination_integrity != "ok":
+                raise BackupError(f"destination integrity check failed: {destination_integrity}")
+
+            source_counts = row_counts(source_connection, VERIFY_TABLES)
+            destination_counts = row_counts(destination_connection, VERIFY_TABLES)
+            count_discrepancies = {
+                table: {"source": source_counts.get(table), "backup": destination_counts.get(table)}
+                for table in sorted(set(source_counts) | set(destination_counts))
+                if source_counts.get(table) != destination_counts.get(table)
+            }
+            destination_connection.close()
+            destination_connection = None
         source_connection = None
-
-        source_connection = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=timeout)
-        destination_connection = sqlite3.connect(f"file:{temporary}?mode=ro", uri=True, timeout=timeout)
-
-        if time.monotonic() >= tracker.deadline:
-            raise BackupTimeout(
-                f"backup deadline reached before integrity verification; "
-                f"diagnostics={tracker.snapshot()}"
-            )
-        destination_integrity = str(destination_connection.execute("PRAGMA quick_check(1)").fetchone()[0])
-        if destination_integrity != "ok":
-            raise BackupError(f"destination integrity check failed: {destination_integrity}")
-
-        source_counts = row_counts(source_connection, VERIFY_TABLES)
-        destination_counts = row_counts(destination_connection, VERIFY_TABLES)
-        count_discrepancies = {
-            table: {"source": source_counts.get(table), "backup": destination_counts.get(table)}
-            for table in sorted(set(source_counts) | set(destination_counts))
-            if source_counts.get(table) != destination_counts.get(table)
-        }
 
         if time.monotonic() >= tracker.deadline:
             raise BackupTimeout(
@@ -291,6 +318,8 @@ def backup_database(
             "elapsed_seconds": round(elapsed, 3),
             "sha256": sha256(destination),
         }
+    except _SnapshotUnavailable as exc:
+        raise BackupError(f"source database snapshot unavailable: {exc}") from exc
     except sqlite3.OperationalError as exc:
         raise BackupError(
             f"SQLite lock or I/O failure: {exc}; diagnostics={tracker.snapshot()}"
@@ -300,7 +329,8 @@ def backup_database(
             destination_connection.close()
         if source_connection is not None:
             source_connection.close()
-        temporary.unlink(missing_ok=True)
+        if temporary_created:
+            temporary.unlink(missing_ok=True)
 
 
 def worker_backup(source: Path, destination: Path, *, timeout: float, max_seconds: float,
@@ -374,6 +404,10 @@ def run_supervised_backup(
     """Run backup in a supervised worker and promote only after independent verification."""
     source = source.resolve()
     destination = destination.resolve()
+    temporary_final = destination.with_name(destination.name + ".tmp")
+    _validate_backup_paths(source, destination, temporary_final)
+    if temporary_final.exists() or temporary_final.is_symlink():
+        raise BackupError(f"backup temporary file already exists: {temporary_final}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     worker_destination = destination.with_name(destination.name + f".worker-{os.getpid()}-{uuid.uuid4().hex}.tmp")
     result_file = destination.with_name(destination.name + f".worker-result-{uuid.uuid4().hex}.json")
@@ -397,6 +431,7 @@ def run_supervised_backup(
 
     started = time.monotonic()
     process: subprocess.Popen | None = None
+    temporary_final_created = False
     try:
         process = subprocess.Popen(
             command,
@@ -445,9 +480,11 @@ def run_supervised_backup(
         if worker_destination_resolved == destination.resolve():
             raise BackupError("worker artifact unexpectedly equals final destination")
 
-        temporary_final = destination.with_name(destination.name + ".tmp")
-        shutil.copy2(worker_destination, temporary_final)
-        temporary_final.chmod(0o600)
+        with worker_destination.open("rb") as worker_artifact:
+            with temporary_final.open("xb") as final_artifact:
+                temporary_final_created = True
+                os.fchmod(final_artifact.fileno(), 0o600)
+                shutil.copyfileobj(worker_artifact, final_artifact)
 
         check = sqlite3.connect(f"file:{temporary_final}?mode=ro", uri=True, timeout=timeout)
         try:
@@ -472,8 +509,10 @@ def run_supervised_backup(
             _terminate_worker(process, termination_grace_seconds)
         if process is not None and process.stderr is not None:
             process.stderr.close()
-        for cleanup_path in (worker_destination, destination.with_name(destination.name + ".tmp"), result_file, progress_file):
+        for cleanup_path in (worker_destination, result_file, progress_file):
             cleanup_path.unlink(missing_ok=True)
+        if temporary_final_created:
+            temporary_final.unlink(missing_ok=True)
 
 
 def main() -> int:

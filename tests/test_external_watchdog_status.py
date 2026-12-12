@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from scripts.watchdog_status import (
     effective_database_path,
     read_watchdog_snapshot,
 )
+from scripts import watchdog_status
 
 
 _NOW = datetime(2026, 11, 29, 18, 0, tzinfo=timezone.utc).timestamp()
@@ -57,6 +60,52 @@ def _classify(snapshot, **kwargs):
         now=_NOW,
         **kwargs,
     )
+
+
+def test_watchdog_snapshot_reads_validated_inode_after_path_swap(monkeypatch, tmp_path):
+    original_directory = tmp_path / "live"
+    replacement_directory = tmp_path / "replacement"
+    held_directory = tmp_path / "original-held"
+    displaced_directory = tmp_path / "replacement-held"
+    original_directory.mkdir()
+    replacement_directory.mkdir()
+    db_path = original_directory / "trading.db"
+    replacement_path = replacement_directory / "trading.db"
+    for path, marker in ((db_path, "validated"), (replacement_path, "substituted")):
+        with sqlite3.connect(path) as connection:
+            connection.execute("CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            connection.execute(
+                "CREATE TABLE tick_runs(status TEXT, payload TEXT, started_at TEXT, completed_at TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO tick_runs VALUES(?,?,?,?)",
+                ("BLOCKED", json.dumps({"source": marker}), _HEARTBEAT, _HEARTBEAT),
+            )
+    original_identity = os.stat(db_path).st_ino
+    replacement_identity = os.stat(replacement_path).st_ino
+    original_connect = watchdog_status.sqlite3.connect
+    opened_identity = None
+    sqlite_target_identity = None
+
+    def swap_during_connect(target, *args, **kwargs):
+        nonlocal opened_identity, sqlite_target_identity
+        os.rename(original_directory, held_directory)
+        os.rename(replacement_directory, original_directory)
+        opened_identity = os.stat(db_path).st_ino
+        target_path = urllib.parse.unquote(urllib.parse.urlsplit(str(target)).path)
+        sqlite_target_identity = os.stat(target_path).st_ino
+        connection = original_connect(target, *args, **kwargs)
+        os.rename(original_directory, displaced_directory)
+        os.rename(held_directory, original_directory)
+        return connection
+
+    monkeypatch.setattr(watchdog_status.sqlite3, "connect", swap_during_connect)
+
+    snapshot = read_watchdog_snapshot(db_path)
+
+    assert opened_identity == replacement_identity
+    assert sqlite_target_identity == original_identity
+    assert snapshot["latest_tick"]["payload"]["source"] == "validated"
 
 
 def test_fresh_completed_blocked_tick_does_not_use_last_success_for_liveness():

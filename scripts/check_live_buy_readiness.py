@@ -10,11 +10,11 @@ Run as the service account so APP_ENV_FILE points at the deployed env file:
       [--verify-exchange]
 
 The checker intends to integrity-scan only the standalone backup supplied via
-``--integrity-db``. Its path, parent directories and contents must remain trusted
-and unchanged throughout the scan: path-stat checks cannot prove which file
-SQLite opened if a path is replaced and restored concurrently. This establishes
-only the backup's page-level integrity, not the live database's current state.
-Without a backup the database condition is UNKNOWN.
+``--integrity-db``. It pins database files by descriptor before SQLite reads
+them; WAL snapshots bind the main file and sidecars in a private directory.
+This establishes page-level backup integrity and a committed live-state snapshot,
+not the live database's state at report time. Without a backup the database
+condition is UNKNOWN.
 
 The watchdog control directory is root-only. When this process cannot read the
 control file it accepts only a fresh, root-owned attestation written by
@@ -47,8 +47,10 @@ import os
 import sqlite3
 import stat
 import sys
+import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from functools import lru_cache
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -208,8 +210,114 @@ def _file_identity(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
+def _private_snapshot_parent(path: Path) -> Path:
+    database_device = os.stat(path).st_dev
+    candidates = (Path(tempfile.gettempdir()), *path.parent.parents, path.parent)
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            info = os.stat(candidate, follow_symlinks=False)
+        except OSError:
+            continue
+        mode = stat.S_IMODE(info.st_mode)
+        protected = not mode & (stat.S_IWGRP | stat.S_IWOTH) or bool(mode & stat.S_ISVTX)
+        if (
+            stat.S_ISDIR(info.st_mode)
+            and info.st_dev == database_device
+            and protected
+            and os.access(candidate, os.W_OK | os.X_OK)
+        ):
+            return candidate
+    raise _SnapshotUnavailable("no protected same-filesystem directory for a WAL snapshot")
+
+
 @contextmanager
-def _snapshot_connection(db_path: Path) -> Iterator[tuple[sqlite3.Connection, Path]]:
+def _pinned_wal_snapshot_path(
+    files: tuple[tuple[Path, tuple[int, int], str], ...], parent: Path,
+) -> Iterator[str]:
+    """Expose descriptor-verified WAL files under a private SQLite basename."""
+    parent_fd = snapshot_fd = None
+    descriptors: list[int] = []
+    snapshot_name = None
+    try:
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        parent_info = os.fstat(parent_fd)
+        path_info = os.stat(parent, follow_symlinks=False)
+        if (parent_info.st_dev, parent_info.st_ino) != (path_info.st_dev, path_info.st_ino):
+            raise _SnapshotUnavailable("database directory changed before it could be pinned")
+
+        for source, expected_identity, _ in files:
+            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            descriptors.append(fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != expected_identity:
+                raise _SnapshotUnavailable("database sidecars changed before they could be pinned")
+
+        for _ in range(10):
+            snapshot_name = f".readiness-snapshot-{os.urandom(16).hex()}"
+            try:
+                os.mkdir(snapshot_name, mode=0o700, dir_fd=parent_fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise _SnapshotUnavailable("could not create a private snapshot directory")
+
+        snapshot_fd = os.open(
+            snapshot_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=parent_fd,
+        )
+        snapshot_info = os.fstat(snapshot_fd)
+        named_info = os.stat(snapshot_name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(snapshot_info.st_mode)
+            or snapshot_info.st_uid != os.geteuid()
+            or stat.S_IMODE(snapshot_info.st_mode) != 0o700
+            or (snapshot_info.st_dev, snapshot_info.st_ino) != (named_info.st_dev, named_info.st_ino)
+        ):
+            raise _SnapshotUnavailable("private snapshot directory identity is unavailable")
+
+        for fd, (_, expected_identity, name) in zip(descriptors, files):
+            source_path = _descriptor_path(fd)
+            if source_path is None:
+                raise _SnapshotUnavailable("no descriptor path is available")
+            os.link(source_path, name, dst_dir_fd=snapshot_fd, follow_symlinks=True)
+            linked = os.stat(name, dir_fd=snapshot_fd, follow_symlinks=False)
+            if (linked.st_dev, linked.st_ino) != expected_identity:
+                raise _SnapshotUnavailable("SQLite snapshot file could not be pinned")
+
+        snapshot_directory = _descriptor_path(snapshot_fd)
+        if snapshot_directory is None:
+            raise _SnapshotUnavailable("no descriptor path is available")
+        yield f"{snapshot_directory}/{files[0][2]}"
+    except OSError as exc:
+        raise _SnapshotUnavailable(f"could not pin SQLite snapshot files: {_error_detail(exc)}") from exc
+    finally:
+        if snapshot_fd is not None:
+            for name in ("snapshot.db", "snapshot.db-wal", "snapshot.db-shm", "snapshot.db-journal"):
+                try:
+                    os.unlink(name, dir_fd=snapshot_fd)
+                except FileNotFoundError:
+                    pass
+            os.close(snapshot_fd)
+        if parent_fd is not None:
+            if snapshot_name is not None:
+                try:
+                    os.rmdir(snapshot_name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+            os.close(parent_fd)
+        for fd in descriptors:
+            os.close(fd)
+
+
+@contextmanager
+def _snapshot_connection(
+    db_path: Path, *, timeout: float = 1,
+) -> Iterator[tuple[sqlite3.Connection, Path]]:
     """Yield a query-only connection over one consistent committed snapshot.
 
     Never creates, migrates, checkpoints or changes the journal mode of the DB.
@@ -217,13 +325,12 @@ def _snapshot_connection(db_path: Path) -> Iterator[tuple[sqlite3.Connection, Pa
     * No ``-wal``: the main file holds every committed transaction, so it is read
       with ``immutable=1`` (no locks, no sidecar files are created) and rejected
       if the file or its sidecars change during the read.
-    * ``-wal`` and ``-shm`` present (service running): read with ``mode=ro``
-      inside a single read transaction, which is SQLite's WAL snapshot
-      isolation. Read-only connections cannot write or checkpoint, and
-      ``NO_CKPT_ON_CLOSE`` is set as well. The only on-disk side effect is
-      SQLite's reader protocol: it may refresh a stale reader slot
-      (``aReadMark``) in the ``-shm`` WAL-index. The main DB, the WAL, the
-      WAL-index headers, hash tables and checkpoint counter are not touched.
+        * ``-wal`` and ``-shm`` present (service running): descriptor-verified hard
+            links for the main DB and sidecars are opened in a private directory, then
+            read with ``mode=ro`` inside one WAL snapshot transaction. The links bind
+            SQLite to the validated inodes while preserving SQLite's shared WAL locks.
+            SQLite may refresh a stale reader slot in the shared ``-shm`` WAL-index;
+            ``NO_CKPT_ON_CLOSE`` prevents checkpointing when supported.
     * Any other sidecar combination, or sidecars that appear, disappear or are
       replaced during the read, is reported as unavailable (UNKNOWN).
     """
@@ -240,18 +347,38 @@ def _snapshot_connection(db_path: Path) -> Iterator[tuple[sqlite3.Connection, Pa
     wal_before, shm_before = _file_identity(wal_path), _file_identity(shm_path)
 
     if wal_before is None:
-        before = path.stat()
-        identity = (
-            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns,
-        )
-        connection = sqlite3.connect(
-            f"file:{quote(str(path))}?mode=ro&immutable=1", uri=True, timeout=1
-        )
+        binding_error = _descriptor_binding_error()
+        if binding_error:
+            raise _SnapshotUnavailable(f"cannot pin database: {binding_error}")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            connection.execute("PRAGMA query_only=ON")
-            yield connection, path
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or (before.st_dev, before.st_ino) != db_identity:
+                raise _SnapshotUnavailable("database changed before it could be pinned")
+            identity = (
+                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+            )
+            descriptor_path = _descriptor_path(fd)
+            if descriptor_path is None:
+                raise _SnapshotUnavailable("no descriptor path is available")
+            connection = sqlite3.connect(
+                f"file:{quote(descriptor_path)}?mode=ro&immutable=1", uri=True, timeout=timeout
+            )
+            try:
+                connection.execute("PRAGMA query_only=ON")
+                yield connection, path
+            finally:
+                connection.close()
+            after = os.fstat(fd)
+            if (
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                != identity
+            ):
+                raise _SnapshotUnavailable(
+                    "database changed during inspection; retry when writes are idle"
+                )
         finally:
-            connection.close()
+            os.close(fd)
         after = path.stat()
         if (
             (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != identity
@@ -267,26 +394,34 @@ def _snapshot_connection(db_path: Path) -> Iterator[tuple[sqlite3.Connection, Pa
         raise _SnapshotUnavailable(
             "database has a WAL file without its -shm index; refusing to create sidecars"
         )
-    connection = sqlite3.connect(
-        f"file:{quote(str(path))}?mode=ro", uri=True, timeout=1, isolation_level=None
-    )
-    try:
-        if hasattr(connection, "setconfig"):
-            connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-        connection.execute("PRAGMA query_only=ON")
-        connection.execute("BEGIN")
-        mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
-        if str(mode).lower() != "wal":
-            raise _SnapshotUnavailable(
-                f"WAL file present but database journal mode is {mode!r}"
-            )
+    with _pinned_wal_snapshot_path(
+        (
+            (path, db_identity, "snapshot.db"),
+            (wal_path, wal_before, "snapshot.db-wal"),
+            (shm_path, shm_before, "snapshot.db-shm"),
+        ),
+        _private_snapshot_parent(path),
+    ) as snapshot_path:
+        connection = sqlite3.connect(
+            f"file:{quote(snapshot_path)}?mode=ro", uri=True, timeout=timeout, isolation_level=None
+        )
         try:
-            yield connection, path
+            if hasattr(connection, "setconfig"):
+                connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+            if str(mode).lower() != "wal":
+                raise _SnapshotUnavailable(
+                    f"WAL file present but database journal mode is {mode!r}"
+                )
+            try:
+                yield connection, path
+            finally:
+                if connection.in_transaction:
+                    connection.execute("COMMIT")
         finally:
-            if connection.in_transaction:
-                connection.execute("COMMIT")
-    finally:
-        connection.close()
+            connection.close()
     if (
         _file_identity(path) != db_identity
         or _file_identity(wal_path) != wal_before
@@ -309,19 +444,72 @@ def _error_detail(exc: BaseException) -> str:
     return _text(f"{type(exc).__name__}{tag}: {exc}", 240)
 
 
+_SQLITE_CONNECT = sqlite3.connect  # unpatched, for the binding self-test only
+
+
+def _descriptor_path(fd: int) -> str | None:
+    for root in ("/proc/self/fd", "/dev/fd"):
+        if os.path.isdir(root):
+            return f"{root}/{fd}"
+    return None
+
+
+@lru_cache(maxsize=1)
+def _descriptor_binding_error() -> str | None:
+    """None when SQLite opens exactly the inode behind a descriptor path.
+
+    Some SQLite builds resolve symlinks themselves and would reopen the original
+    pathname, which defeats the pinning; prove it here by swapping the path.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="readiness-binding-") as scratch:
+            for name in ("pinned", "other"):
+                with closing(_SQLITE_CONNECT(Path(scratch) / name)) as connection:
+                    connection.execute("CREATE TABLE marker(value TEXT)")
+                    connection.execute("INSERT INTO marker VALUES (?)", (name,))
+                    connection.commit()
+            fd = os.open(Path(scratch) / "pinned", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                path = _descriptor_path(fd)
+                if path is None:
+                    return "no descriptor path (/proc/self/fd or /dev/fd) is available"
+                os.rename(Path(scratch) / "pinned", Path(scratch) / "held")
+                os.link(Path(scratch) / "other", Path(scratch) / "pinned")
+                with closing(_SQLITE_CONNECT(
+                    f"file:{quote(path)}?mode=ro&immutable=1", uri=True, timeout=1
+                )) as connection:
+                    seen = connection.execute("SELECT value FROM marker").fetchone()[0]
+                if seen != "pinned":
+                    return "SQLite reopened the pathname instead of the pinned descriptor"
+            finally:
+                os.close(fd)
+    except (OSError, sqlite3.Error) as exc:
+        return f"descriptor binding self-test failed: {_error_detail(exc)}"
+    return None
+
+
 def read_integrity_check(
     live_path: Path, backup_path: Path, live_user_version: Any = None,
 ) -> tuple[list[str] | None, str | None, str | None]:
-    """``PRAGMA quick_check(1)`` on a standalone backup under a stable, trusted path.
+    """``PRAGMA quick_check(1)`` on a standalone backup pinned by file descriptor.
+
+    The backup is opened once (``O_NOFOLLOW`` on the final component); every check
+    is made on that descriptor with ``fstat`` and SQLite is handed the descriptor's
+    own path, so the inspected file is the validated inode even if the pathname
+    or a parent directory is replaced afterwards. If the SQLite build cannot honour
+    that binding the check fails closed instead of reopening by name.
 
     Returns (quick_check rows, error, description of the file that was checked).
-    Path checks cannot bind SQLite's independently opened file to the validated
-    inode if the path is replaced and restored during the check.
     """
+    fd = None
     try:
+        binding_error = _descriptor_binding_error()
+        if binding_error:
+            return None, f"cannot pin the integrity database: {binding_error}", None
         live = live_path.resolve(strict=True)
         backup = backup_path.resolve(strict=True)
-        before = os.lstat(backup)
+        fd = os.open(backup, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode):
             return None, "integrity database is not a regular file", None
         if os.path.samestat(os.lstat(live), before):
@@ -332,7 +520,7 @@ def read_integrity_check(
         if age > _INTEGRITY_MAX_AGE:
             return None, f"integrity database is older than {_INTEGRITY_MAX_AGE}", None
         connection = sqlite3.connect(
-            f"file:{quote(str(backup))}?mode=ro&immutable=1", uri=True, timeout=1
+            f"file:{quote(_descriptor_path(fd))}?mode=ro&immutable=1", uri=True, timeout=1
         )
         try:
             connection.execute("PRAGMA query_only=ON")
@@ -351,15 +539,18 @@ def read_integrity_check(
             result = [str(row[0]) for row in connection.execute("PRAGMA quick_check(1)")]
         finally:
             connection.close()
-        after = os.lstat(backup)
-        if (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
-            before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+        after = os.fstat(fd)
+        if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns,
         ):
             return None, "integrity database changed during the check", None
         captured = datetime.fromtimestamp(before.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         return result, None, f"{backup.name} (last modified {captured}, {age.total_seconds() / 3600:.1f}h old)"
     except (OSError, sqlite3.Error, ValueError) as exc:
         return None, f"integrity check failed: {_error_detail(exc)}", None
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _tables(connection: sqlite3.Connection) -> set[str]:
@@ -1368,7 +1559,10 @@ def _exchange_checks(
         open_orders = Check("open_orders", UNKNOWN, positions_error or "live positions unavailable")
     else:
         try:
-            _expected, unexpected, missing_stops = classify_open_orders(orders, positions, settings)
+            _expected, unexpected, missing_stops = classify_open_orders(
+                orders, positions, settings,
+                exchange_balances=totals, symbol_filters=evidence.symbol_filters,
+            )
         except Exception as exc:  # noqa: BLE001
             open_orders = Check("open_orders", UNKNOWN, f"open orders could not be classified ({type(exc).__name__})")
         else:

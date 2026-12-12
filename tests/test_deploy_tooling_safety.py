@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -31,6 +32,42 @@ _GIT_ENV = {
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
     "GIT_CONFIG_NOSYSTEM": "1",
 }
+
+
+def test_service_binds_loopback_and_disables_uvicorn_proxy_rewriting():
+    unit = (REPO / "deploy/systemd/crypto-bot.service").read_text()
+    command = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+    assert "--host 127.0.0.1" in command
+    assert "--no-proxy-headers" in command
+
+
+def test_nginx_template_restricts_hosts_and_overwrites_forwarded_headers():
+    template = (REPO / "deploy/nginx/profitstream.conf.template").read_text()
+    assert "listen 80 default_server;" in template
+    assert "listen 443 ssl default_server;" in template
+    assert "ssl_reject_handshake on;" in template
+    assert "server_name __PUBLIC_HOST__;" in template
+    assert "proxy_pass http://127.0.0.1:8000;" in template
+    assert "proxy_set_header Host __PUBLIC_HOST__;" in template
+    assert "proxy_set_header X-Forwarded-For $remote_addr;" in template
+    assert "proxy_set_header X-Forwarded-Proto https;" in template
+    assert "proxy_add_x_forwarded_for" not in template
+
+
+@pytest.mark.parametrize("state, allowed", [
+    ("allowed-v1\n", True), ("stopped-v1\n", False),
+    ("allowed-v1\nstopped-v1\n", False), ("allowed-v1", False),
+])
+def test_service_guard_requires_exact_control_state(tmp_path, state, allowed):
+    unit = (REPO / "deploy/systemd/crypto-bot.service").read_text()
+    line = next(line for line in unit.splitlines() if line.startswith("ExecCondition="))
+    command = shlex.split(line.removeprefix("ExecCondition=+"))
+    control = tmp_path / "control-state"
+    control.write_text(state)
+    command[-1] = command[-1].replace("/var/lib/crypto-bot-watchdog/control-state", str(control))
+    assert (subprocess.run(command, check=False).returncode == 0) is allowed
+    (tmp_path / "control-state.pending").symlink_to(tmp_path / "missing")
+    assert subprocess.run(command, check=False).returncode != 0
 
 
 def test_preflight_database_probe_never_integrity_scans_live_state(tmp_path, monkeypatch, capsys):
@@ -166,6 +203,40 @@ def test_bootstrap_refuses_on_existing_installation_before_any_command(tmp_path)
     assert _digest(work) == before
 
 
+def test_bootstrap_preserves_existing_watchdog_control_state(tmp_path):
+    bin_dir, log = _recording_bin(tmp_path)
+    control_state = tmp_path / "watchdog" / "control-state"
+    control_state.parent.mkdir()
+    control_state.write_text("stopped-v1\n")
+    app_dir = tmp_path / "new-install"
+
+    result = subprocess.run(
+        ["bash", str(BOOTSTRAP)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(_ssh_home(tmp_path)),
+            "APP_DIR": str(app_dir), "WATCHDOG_CONTROL_STATE_FILE": str(control_state),
+        },
+    )
+
+    assert result.returncode == 1
+    assert "watchdog control state" in result.stderr
+    assert control_state.read_text() == "stopped-v1\n"
+    assert not log.exists()
+
+
+def test_bootstrap_provisions_service_environment_and_watchdog_components():
+    script = BOOTSTRAP.read_text()
+
+    assert "getent passwd cryptobot" in script and "useradd --system" in script
+    assert 'install -m 0600 -o cryptobot -g cryptobot "$APP_DIR/.env.example" /var/lib/crypto-bot/.env' in script
+    assert 'chown -R cryptobot:cryptobot "$APP_DIR/data" "$APP_DIR/logs"' in script
+    assert 'deploy/systemd/crypto-bot-risk.service' in script
+    assert 'deploy/systemd/crypto-bot-watchdog.service' in script
+    assert 'deploy/systemd/crypto-bot-watchdog.timer' in script
+    assert "systemctl enable --now crypto-bot-watchdog.timer" in script
+    assert "systemctl enable crypto-bot-risk.service" not in script
+
+
 @pytest.mark.parametrize("script", [DEPLOY_NOW, BOOTSTRAP, GATE])
 def test_deployment_tooling_never_touches_ssh_authorization(script):
     text = script.read_text()
@@ -211,7 +282,7 @@ class Fixture:
         backup = self.bk / "trading.db"
         backup.write_bytes(b"SQLite format 3\x00" + os.urandom(4096))
         sha = hashlib.sha256(backup.read_bytes()).hexdigest()
-        (self.bk / "backup.log").write_text(f"BACKUP PROGRESS: 100%\nBACKUP OK\nsha256: {sha}\nstatus: OK\n")
+        (self.bk / "backup.log").write_text(f"BACKUP PROGRESS: 100%\nBACKUP OK\ndestination_integrity: ok\nsha256: {sha}\nstatus: OK\n")
         (self.bk / "trading.db.sha256").write_text(f"{sha}  {backup}\n")
         (self.bk / "migration-rehearsal.txt").write_text(
             f"startup migration seconds: 1.0\nREHEARSAL OK target={self.target}\n"
@@ -444,6 +515,8 @@ def test_coordinated_operator_stop_is_enforced(gate, mutate, expected):
     [
         (lambda g: (g.bk / "trading.db").unlink(), "backup $BK/trading.db is missing"),
         (lambda g: (g.bk / "backup.log").write_text("BACKUP FAILED: timeout\n"), "does not show BACKUP OK"),
+        (lambda g: (g.bk / "backup.log").write_text((g.bk / "backup.log").read_text().replace("destination_integrity: ok", "destination_integrity: failed")), "destination_integrity: ok"),
+        (lambda g: (g.bk / "backup.log").write_text((g.bk / "backup.log").read_text() + "destination_integrity: ok\n"), "destination_integrity: ok"),
         (lambda g: (g.bk / "trading.db").write_bytes(b"tampered"), "does not match the utility's record"),
         (lambda g: (g.bk / "trading.db.sha256").write_text("0" * 64 + "  x\n"), "trading.db.sha256 is missing or does not match"),
         (lambda g: (g.bk / "trading.db.sha256").unlink(), "trading.db.sha256 is missing or does not match"),
@@ -453,7 +526,7 @@ def test_coordinated_operator_stop_is_enforced(gate, mutate, expected):
          "migration rehearsal record"),
         (lambda g: (g.bk / "migration-rehearsal.txt").write_text("REHEARSAL FAILED\n"), "migration rehearsal record"),
     ],
-    ids=["no-backup", "backup-failed", "sha-mismatch", "independent-mismatch", "independent-missing",
+    ids=["no-backup", "backup-failed", "integrity-failed", "integrity-duplicate", "sha-mismatch", "independent-mismatch", "independent-missing",
          "backup-before-stop", "no-rehearsal", "rehearsal-other-target", "rehearsal-failed"],
 )
 def test_backup_and_rehearsal_prerequisites_are_enforced(gate, mutate, expected):

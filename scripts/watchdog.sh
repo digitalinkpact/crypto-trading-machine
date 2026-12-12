@@ -73,7 +73,7 @@ restart_service() {
         log "automatic restart refused: could not persist restart cooldown state"
         return 1
     fi
-    log "restarting crypto-bot.service after verified service/tick failure"
+    log "restarting crypto-bot.service after verified service/tick failure or inactive state"
     if ! systemctl restart crypto-bot.service; then
         log "crypto-bot.service restart command failed"
         return 1
@@ -99,6 +99,7 @@ if [[ "$SYSTEMD_AVAILABLE" == true ]]; then
             ;;
         inactive)
             log "WATCHDOG_STATUS=SERVICE_INACTIVE"
+            restart_service || exit 1
             exit 0
             ;;
         activating|deactivating|reloading)
