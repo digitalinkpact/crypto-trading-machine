@@ -9,6 +9,7 @@ value typed or exported by an unprivileged caller can never satisfy the check.
 
     python3 -m scripts.operator_control_attestation issue   # as root
     python3 -m scripts.operator_control_attestation guard -- <enable/restart command>
+    python3 -m scripts.operator_control_attestation guard-stopped -- <deployment command>
 
 An attestation is advisory evidence for the readiness report only: it can be up to
 60s old, so it is never sufficient authorization to enable BUYs. ``guard`` is the
@@ -21,6 +22,10 @@ run: those need the same lock. Inherited guard context makes these calls fail
 promptly, but it can be stripped by another process and is not a security
 boundary. Keep commands short; stop/resume wait at most 30 seconds and watchdog
 runs skip recovery while the lock is held.
+
+``guard-stopped`` requires the exact stopped state and holds the same lock while
+its child runs. It is not a deployment gate or authorization to start a service;
+the existing gate's watchdog-timer requirements still apply.
 
 Standard library only: this runs as root and must not import application code.
 """
@@ -149,7 +154,8 @@ def _control_lock(control_file: Path, lock_wait: float):
     lock_path = Path(f"{control_file}.lock")
     if lock_path.is_symlink():
         raise AttestationError("watchdog control lock is unavailable")
-    with open(lock_path, "ab") as lock:
+    descriptor = os.open(lock_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(descriptor, "ab") as lock:
         deadline = time.monotonic() + lock_wait
         while True:
             try:
@@ -159,7 +165,7 @@ def _control_lock(control_file: Path, lock_wait: float):
                 if time.monotonic() >= deadline:
                     raise AttestationError("watchdog control lock is busy") from None
                 time.sleep(0.1)
-        yield
+        yield lock
 
 
 def issue(control_file: Path, output: Path, *, now: float | None = None, lock_wait: float = 30.0) -> str:
@@ -186,21 +192,34 @@ def issue(control_file: Path, output: Path, *, now: float | None = None, lock_wa
 
 def guard(control_file: Path, command: list[str], *, lock_wait: float = 30.0) -> int:
     """Run ``command`` only while holding the control lock with state still ``allowed``."""
+    return _guard_state(control_file, command, "allowed", lock_wait=lock_wait)
+
+
+def guard_stopped(control_file: Path, command: list[str], *, lock_wait: float = 30.0) -> int:
+    """Run a deployment command under the lock only while operator control is stopped."""
+    return _guard_state(control_file, command, "stopped", lock_wait=lock_wait)
+
+
+def _guard_state(control_file: Path, command: list[str], required: str, *, lock_wait: float) -> int:
     if not command:
         raise AttestationError("no command given")
-    with _control_lock(control_file, lock_wait):
+    with _control_lock(control_file, lock_wait) as lock:
         state = _read_control_state(control_file)
-        if state != "allowed":
+        if state != required:
             raise AttestationError(f"operator control is {state}; refusing to run the command")
         env = os.environ.copy()
         env["PROFITSTREAM_CONTROL_GUARD_ACTIVE"] = "1"
         env["WATCHDOG_CONTROL_STATE_FILE"] = str(control_file.absolute())
+        if required == "stopped":
+            env["PROFITSTREAM_STOP_GUARD_FD"] = str(lock.fileno())
+            return subprocess.run(command, check=False, env=env, pass_fds=(lock.fileno(),)).returncode
+        env.pop("PROFITSTREAM_STOP_GUARD_FD", None)
         return subprocess.run(command, check=False, env=env).returncode
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("issue", "guard"))
+    parser.add_argument("command", choices=("issue", "guard", "guard-stopped"))
     parser.add_argument(
         "--control-file", type=Path,
         default=Path(os.environ.get("WATCHDOG_CONTROL_STATE_FILE") or DEFAULT_CONTROL_FILE),
@@ -213,9 +232,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "issue" and args.rest:
         parser.error("issue takes no trailing arguments; options must precede issue")
     try:
-        if args.command == "guard":
+        if args.command in ("guard", "guard-stopped"):
             rest = args.rest[1:] if args.rest[:1] == ["--"] else args.rest
-            return guard(args.control_file, rest)
+            operation = guard if args.command == "guard" else guard_stopped
+            return operation(args.control_file, rest)
         state = issue(args.control_file, args.output)
     except (AttestationError, OSError) as exc:
         print(f"attestation not issued: {exc}" if args.command == "issue" else f"guard refused: {exc}", file=sys.stderr)

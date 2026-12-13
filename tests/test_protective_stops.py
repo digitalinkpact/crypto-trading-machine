@@ -86,6 +86,27 @@ def test_open_order_classifier_rejects_nonpositive_stop_price():
     assert missing == {coid}
 
 
+def test_open_order_classifier_rejects_negative_executed_quantity():
+    position = {"symbol": "ADAUSDT", "mode": "live", "qty": "1", "entry_ts": "t1"}
+    coid = stop_coid("pstop-", "ADAUSDT", "t1")
+    order = {
+        "clientOrderId": coid, "symbol": "ADAUSDT", "side": "SELL", "type": "STOP_LOSS",
+        "status": "NEW", "origQty": "0.5", "executedQty": "-0.5", "stopPrice": "1",
+    }
+    settings = SimpleNamespace(
+        exchange_native_stops_enabled=True, exchange_stop_coid_prefix="pstop-",
+        exchange_stop_allowed=lambda _symbol: True,
+    )
+
+    expected, unexpected, missing = classify_open_orders(
+        [order], [position], settings, exchange_balances={"ADA": Decimal("1")}
+    )
+
+    assert coid in expected
+    assert unexpected == [order]
+    assert missing == {coid}
+
+
 def test_feasible_blocks_below_min_notional_and_bad_inputs():
     m = _mgr(FakeExchange())
     plan = m.plan("BTCUSDT", Decimal("0.01"), Decimal("100"), "t")  # notional 0.99

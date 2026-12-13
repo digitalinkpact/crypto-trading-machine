@@ -9,9 +9,11 @@ revision (stdlib only, no app imports):
 
 It verifies the target revision, an unambiguous fast-forward that cannot
 overwrite local work, LIVE_BUYS_ENABLED not enabled, the coordinated operator
-stop, that crypto-bot, crypto-bot-risk and the watchdog are stopped with no
-app process left running old code (systemd + /proc), the operator-recorded
+stop, that crypto-bot and crypto-bot-risk are stopped with no app process left
+running old code (systemd + /proc), the operator-recorded
 pre-deployment unit states, the verified backup and the migration rehearsal.
+An active watchdog timer is accepted only with the inherited, held stopped-state
+control lock and a verified stop-aware watchdog execution context.
 
 After startup, `--verify-running` checks that crypto-bot (and crypto-bot-risk,
 if it was running before the deployment) are active with a MainPID that started
@@ -58,6 +60,11 @@ LIVE_BUYS_KEY = "LIVE_BUYS_ENABLED"
 _FALSE = {"0", "false", "f", "no", "n", "off"}
 _TRUE = {"1", "true", "t", "yes", "y", "on"}
 _SHA_LINE = re.compile(r"^sha256: ([0-9a-f]{64})$")
+_STOP_AWARE_WATCHDOG_HASHES = frozenset({
+    "dc3b9dbffae430752d4beced0cce1a929890e0b484ea4f541809e86d727d8367",
+    "5da9404bfdf83bb8520d93bb8f30cdfbfcc7c8b37f6aee39d40a08a35063779f",
+})
+_WATCHDOG_CONTROL_HASH = "205f16fd7f6d0da4397351815084ffffcd2baf33d9358f68252d1e085defa71b"
 
 
 class Gate:
@@ -98,6 +105,105 @@ def _regular_file(path: Path) -> bool:
     try:
         return stat.S_ISREG(os.lstat(path).st_mode)
     except OSError:
+        return False
+
+
+def _checked_systemctl(*args: str) -> str:
+    result = subprocess.run(["/usr/bin/systemctl", *args], capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode:
+        raise ValueError("systemd properties could not be verified")
+    return result.stdout.strip()
+
+
+def _stopped_guard_lock_held(control_file: Path) -> bool:
+    try:
+        descriptor = int(os.environ.get("PROFITSTREAM_STOP_GUARD_FD", ""))
+        lock_path = Path(f"{control_file}.lock")
+        if lock_path.is_symlink():
+            return False
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022 or info.st_nlink != 1:
+            return False
+        if not os.path.samestat(info, os.stat(lock_path, follow_symlinks=False)):
+            return False
+        text = Path(f"/proc/self/fdinfo/{descriptor}").read_text(encoding="ascii")
+        for line in text.splitlines():
+            match = re.fullmatch(r"\s*lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+\d+\s+([0-9a-f]+):([0-9a-f]+):(\d+)\s+0\s+EOF", line)
+            if match and (int(match[1], 16), int(match[2], 16), int(match[3])) == (
+                os.major(info.st_dev), os.minor(info.st_dev), info.st_ino,
+            ):
+                return True
+    except (OSError, ValueError, UnicodeError):
+        return False
+    return False
+
+
+def _trusted_search_path(value: str) -> bool:
+    for item in value.split(":"):
+        path = Path(item)
+        if not path.is_absolute():
+            return False
+        while not path.exists():
+            if path == path.parent:
+                return False
+            path = path.parent
+        info = path.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            return False
+    return True
+
+
+def _guarded_watchdog_safe(app_dir: Path, control_file: Path) -> bool:
+    try:
+        if not _stopped_guard_lock_held(control_file):
+            return False
+        directory = os.lstat(control_file.parent)
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+            return False
+        control = os.lstat(control_file)
+        if not stat.S_ISREG(control.st_mode) or control.st_uid != os.geteuid() or control.st_mode & 0o077 or control.st_nlink != 1:
+            return False
+        for parent in (app_dir, app_dir / "scripts"):
+            info = os.lstat(parent)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                return False
+        for relative, hashes in (
+            ("scripts/watchdog.sh", _STOP_AWARE_WATCHDOG_HASHES),
+            ("scripts/watchdog_control.sh", {_WATCHDOG_CONTROL_HASH}),
+        ):
+            path = app_dir / relative
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                return False
+            if _sha256(path) not in hashes:
+                return False
+        def property_value(name: str) -> str:
+            return _checked_systemctl("show", "-p", name, "--value", WATCHDOG_SERVICE)
+
+        start = property_value("ExecStart")
+        expected = str(app_dir / "scripts/watchdog.sh")
+        if not start.startswith(f"{{ path={expected} ; argv[]={expected} ; ignore_errors=no ;"):
+            return False
+        if property_value("User") != "root" or property_value("WorkingDirectory") != str(app_dir):
+            return False
+        if property_value("Environment") != "APP_ENV_FILE=/var/lib/crypto-bot/.env":
+            return False
+        if property_value("FragmentPath") != "/etc/systemd/system/crypto-bot-watchdog.service":
+            return False
+        if any(property_value(name) for name in (
+            "ExecStartPre", "ExecStartPost", "ExecCondition", "ExecStop", "ExecStopPost",
+            "EnvironmentFiles", "DropInPaths", "PassEnvironment", "UnsetEnvironment",
+            "RootDirectory", "RootImage", "ExecSearchPath",
+        )):
+            return False
+        inherited = _checked_systemctl("show-environment").splitlines()
+        if any(line.partition("=")[0] not in {"LANG", "PATH"} for line in inherited):
+            return False
+        search_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin"
+        if f"PATH={search_path}" not in inherited or not _trusted_search_path(search_path):
+            return False
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
@@ -320,7 +426,7 @@ def scan_app_processes(proc_root: Path, app_dir: Path) -> list[dict]:
     return found
 
 
-def check_operator_stop(gate: Gate, control_file: Path) -> None:
+def check_operator_stop(gate: Gate, control_file: Path, app_dir: Path) -> None:
     pending = Path(f"{control_file}.pending")
     gate.result(
         not os.path.lexists(pending),
@@ -334,17 +440,21 @@ def check_operator_stop(gate: Gate, control_file: Path) -> None:
         "operator stop is not recorded (run scripts/watchdog_control.sh stop)",
     )
     service = _systemctl("is-active", SERVICE)
-    gate.result(service == "inactive", f"{SERVICE} is inactive", f"{SERVICE} is {service or 'unknown'}, expected inactive")
+    main_pid = _systemctl("show", "-p", "MainPID", "--value", SERVICE)
+    substate = _systemctl("show", "-p", "SubState", "--value", SERVICE)
+    service_stopped = (service, substate) in {("inactive", "dead"), ("failed", "failed")} and main_pid == "0"
+    gate.result(service_stopped, f"{SERVICE} is stopped with no MainPID", f"{SERVICE} is {service or 'unknown'} with MainPID {main_pid or 'unknown'}")
     timer = _systemctl("is-active", WATCHDOG_TIMER)
+    guarded = timer == "active" and stopped and _guarded_watchdog_safe(app_dir, control_file)
     gate.result(
-        timer == "inactive",
-        f"{WATCHDOG_TIMER} is inactive",
-        f"{WATCHDOG_TIMER} is {timer or 'unknown'}; stop it (older watchdogs ignore the control state)",
+        timer == "inactive" or guarded,
+        f"{WATCHDOG_TIMER} is inactive or protected by the verified stopped-state lock",
+        f"{WATCHDOG_TIMER} is {timer or 'unknown'} without a verified stopped-state lock and watchdog",
     )
     watchdog = _systemctl("is-active", WATCHDOG_SERVICE)
     gate.result(
-        watchdog == "inactive",
-        f"{WATCHDOG_SERVICE} is inactive",
+        watchdog == "inactive" or (guarded and watchdog in {"active", "activating"}),
+        f"{WATCHDOG_SERVICE} is inactive or blocked by the verified stopped-state lock",
         f"{WATCHDOG_SERVICE} is {watchdog or 'unknown'}; wait for the current run to finish",
     )
 
@@ -531,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
             check_revision(gate, args.app_dir, args.target, args.backup_dir)
             check_worktree(gate, args.app_dir, args.target, args.backup_dir)
             check_live_buys(gate, args.app_dir, args.env_file, args.target)
-            check_operator_stop(gate, args.control_file)
+            check_operator_stop(gate, args.control_file, args.app_dir)
             check_transition_services(gate, args.app_dir, args.backup_dir, args.proc_root)
             check_backup(gate, args.backup_dir, args.control_file, args.target)
     except Exception as exc:  # noqa: BLE001

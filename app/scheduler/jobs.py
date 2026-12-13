@@ -152,7 +152,7 @@ async def reconcile_order_fills() -> None:
         log.info("fill reconciliation skipped; live BUY or portfolio reconciliation is active")
         return
     try:
-        result = await reconcile_fills(mode=mode, limit=20)
+        result = await reconcile_fills(mode=mode, limit=20, orders_lookback=None)
         log.info("fill reconciliation mode=%s result=%s", mode, result)
     except Exception as exc:  # noqa: BLE001
         log.exception("fill reconciliation job failed: %s", exc)

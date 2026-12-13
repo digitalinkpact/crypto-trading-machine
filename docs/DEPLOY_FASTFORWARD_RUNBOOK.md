@@ -131,6 +131,19 @@ listed in `deps_units_changed.txt` are installed in §10.
 
 ## 5. Coordinated operator stop
 
+For an already-stopped deployment where the watchdog timer must remain active,
+do not run the legacy timer-stop commands below. The updated gate can accept an
+active timer only when a root-run `operator_control_attestation guard-stopped`
+holds the actual control lock for the entire reviewed deployment transaction,
+the marker is exactly `stopped-v1`, the watchdog scripts match the recognized
+stop-aware versions, and the effective watchdog unit and environment match the
+gate's strict checks. The guarded transaction must run the gate immediately
+before the fast-forward and retain the same lock through unit installation and
+systemd reload. A gate pass or an environment variable alone does not hold the
+lock or authorize deployment. Any mismatch fails closed; do not stop the timer
+or bypass the checks to make the gate pass when watchdog protection must remain
+active. Recovery authorization remains separate.
+
 The watchdog would otherwise restart `crypto-bot` during the deployment. Older
 deployed watchdogs ignore the control state, so the timer is stopped as well.
 `watchdog_control.sh stop` records the durable stop intent **before** stopping
@@ -259,8 +272,9 @@ It refuses unless: the target is a full hash, exists, is a fast-forward of the
 recorded HEAD and is on `origin/main`; no tracked file is modified and no
 untracked file is new; the target adds no path that already exists on disk;
 `LIVE_BUYS_ENABLED` is not enabled (service env file, repo `.env`, installed
-unit, target unit); the operator stop is recorded; `crypto-bot`,
-`crypto-bot-risk`, the watchdog service and timer are inactive (systemd); no
+unit, target unit); the operator stop is recorded; `crypto-bot` and
+`crypto-bot-risk` are stopped (systemd), and the watchdog is inactive or
+satisfies the guarded-timer conditions in §5; no
 main, risk or app-directory python process is running (/proc);
 `$BK/services-before.txt` records all four units with an unambiguous
 `crypto-bot-risk` state (operator evidence); the backup log, SHA-256,

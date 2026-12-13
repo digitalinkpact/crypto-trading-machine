@@ -205,6 +205,58 @@ async def test_clean_state_is_ready(db):
     assert "test-key-not-real" not in text and "test-secret-not-real" not in text
 
 
+@pytest.mark.parametrize("stage", [None, "FILLS_PENDING", "FILLED_VERIFIED"])
+async def test_recorded_intent_requires_terminal_exchange_verification(db, stage):
+    store, path = db
+    store.record_order_intent({
+        "client_order_id": "recorded-check", "mode": "live", "symbol": "ETHUSDT",
+        "side": "BUY", "qty": "1",
+    })
+    store.update_order_intent("recorded-check", "FILLED", {}, recorded=True)
+    if stage is not None:
+        store.upsert_fill_reconciliation({
+            "client_order_id": "recorded-check", "mode": "live", "symbol": "ETHUSDT",
+            "side": "BUY", "stage": stage,
+        })
+
+    report = await _report(path)
+
+    assert _status(report)["order_intents"] == (READY if stage == "FILLED_VERIFIED" else BLOCKED)
+
+
+@pytest.mark.parametrize("stage", [None, "FILLS_PENDING", "FILLED_VERIFIED"])
+async def test_legacy_recorded_order_requires_exchange_verification(db, stage):
+    store, path = db
+    store.record_order(mode="live", symbol="ETHUSDT", side="SELL", qty=1,
+                       price=100, client_order_id="legacy-order")
+    if stage is not None:
+        store.upsert_fill_reconciliation({
+            "client_order_id": "legacy-order", "mode": "live", "symbol": "ETHUSDT",
+            "side": "SELL", "stage": stage,
+        })
+
+    report = await _report(path)
+
+    assert _status(report)["order_intents"] == (READY if stage == "FILLED_VERIFIED" else BLOCKED)
+    assert bool(store.unresolved_order_intents("live")) is (stage != "FILLED_VERIFIED")
+
+
+@pytest.mark.parametrize("side", [None, "BUY"])
+async def test_legacy_recorded_order_rejects_missing_or_mismatched_side(db, side):
+    store, path = db
+    store.record_order(mode="live", symbol="ETHUSDT", side="SELL", qty=1,
+                       price=100, client_order_id="legacy-side")
+    store.upsert_fill_reconciliation({
+        "client_order_id": "legacy-side", "mode": "live", "symbol": "ETHUSDT",
+        "side": side, "stage": "FILLED_VERIFIED",
+    })
+
+    report = await _report(path)
+
+    assert _status(report)["order_intents"] == BLOCKED
+    assert store.unresolved_order_intents("live")
+
+
 async def test_emergency_halt_blocks(db):
     store, path = db
     store.kv_set("emergency_halt", {"active": True, "level": "order_outcome_unknown", "reason": "verify coid"})

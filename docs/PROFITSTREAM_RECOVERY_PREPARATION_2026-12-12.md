@@ -19,6 +19,20 @@
   34.1 GB free. The runbook's three-times-DB requirement is approximately
   43.6 GB. Provide additional verified storage; do not delete trading or audit
   records to make space. Re-measure immediately before backup and rehearsal.
+- A later post-stop attempt created
+  `/root/ps-poststop-backup.ZEIbj0uW/trading.db`, but its SSH session ended
+  without the backup tool recording `BACKUP OK` or its integrity result. An
+  independent immutable `quick_check(1)` returned `ok`; source and candidate
+  financial-table row digests matched for orders, closed trades, positions,
+  intents, fill reconciliation, reconciliation states and KV. The candidate
+  SHA-256 was `7b1c8dda574cd37d0244ee93e267861db74366b58c783f28bc9f79208ef1608f`;
+  the live database SHA-256 was different. These observations do not replace
+  the required completed backup-tool log or prove all historical evidence.
+  Preserve the candidate and investigate before another backup attempt.
+- The stopped ledger contained 1,176 live order rows across 57 symbols with no
+  fill-reconciliation rows. One sampled order was found on the exchange; this
+  is not complete historical reconciliation. Treat those orders as unverified
+  until their exchange evidence is checked.
 - The effective base URL is HTTP on the public IP. No real domain or approved
   private-access configuration has been established. The Nginx template is
   uninstalled; do not request a certificate for its placeholder.

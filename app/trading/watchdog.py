@@ -226,7 +226,7 @@ async def _verify_safe_to_resume(mode: str) -> tuple[bool, str]:
         return False, f"balance verification failed: {e}"
 
     try:
-        storage.all_positions()
+        positions = storage.all_positions()
     except Exception as e:  # noqa: BLE001
         return False, f"position verification failed: {e}"
 
@@ -236,6 +236,22 @@ async def _verify_safe_to_resume(mode: str) -> tuple[bool, str]:
         return False, f"open-order verification failed: {e}"
 
     settings = get_settings()
+    if mode == "live":
+        from app.trading.protective_stops import classify_open_orders
+
+        if not isinstance(orders, list) or any(not isinstance(order, dict) for order in orders):
+            return False, "open-order verification returned invalid data"
+        try:
+            _expected, unexpected, missing = classify_open_orders(orders, positions, settings)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"open-order classification failed: {type(exc).__name__}"
+        if missing:
+            return False, "protective stop missing or inactive for " + ", ".join(sorted(
+                str(position.get("symbol")) for position in positions
+                if position.get("mode") == "live"
+            ))
+        if unexpected:
+            return False, f"open-order verification found {len(unexpected)} unexpected order(s)"
     if mode == "live" and getattr(settings, "exchange_native_stops_enabled", False):
         from decimal import Decimal, InvalidOperation
 
@@ -250,7 +266,7 @@ async def _verify_safe_to_resume(mode: str) -> tuple[bool, str]:
             )
             open_by_position.setdefault(key, []).append(order)
         total_balances = snap.get("all_balances", {})
-        for position in storage.all_positions():
+        for position in positions:
             symbol = str(position.get("symbol", "")).upper()
             if position.get("mode") != "live" or not settings.exchange_stop_allowed(symbol):
                 continue

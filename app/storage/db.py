@@ -649,7 +649,16 @@ class Storage:
                 "ORDER BY COALESCE(r.checked_at,'') ASC,i.updated_at ASC",
                 (mode,),
             ).fetchall()
-        return [dict(row) for row in rows]
+            unverified_orders = connection.execute(
+                "SELECT o.client_order_id,o.symbol,o.side,'UNVERIFIED_RECORDED_ORDER' AS status "
+                "FROM orders o LEFT JOIN fill_reconciliation r ON r.client_order_id=o.client_order_id "
+                "WHERE o.mode=? AND (o.client_order_id IS NULL OR o.client_order_id='' "
+                "OR r.client_order_id IS NULL OR r.mode IS NOT o.mode OR r.symbol IS NOT o.symbol OR r.side IS NOT o.side "
+                "OR r.discrepancy IS NOT NULL OR r.stage NOT IN "
+                "('FILLED_VERIFIED','PARTIAL_TERMINAL_VERIFIED')) ORDER BY o.id",
+                (mode,),
+            ).fetchall()
+        return [dict(row) for row in (*rows, *unverified_orders)]
 
     # ── KV (used for autopilot state) ────────────────────────────────
     def kv_set(self, key: str, value: Any) -> None:
@@ -1049,6 +1058,23 @@ class Storage:
                 (mode, client_order_id),
             ).fetchone()
         return dict(row) if row else None
+
+    def unverified_orders_for_reconciliation(
+        self, mode: str, *, cutoff: str | None, limit: int,
+    ) -> list[dict]:
+        with self._lock, self._conn() as connection:
+            rows = connection.execute(
+                "SELECT o.client_order_id,o.mode,o.symbol,o.side,o.ts "
+                "FROM orders o LEFT JOIN fill_reconciliation r ON r.client_order_id=o.client_order_id "
+                "WHERE o.mode=? AND o.client_order_id IS NOT NULL AND o.client_order_id!='' "
+                "AND (? IS NULL OR o.ts>=?) AND (r.client_order_id IS NULL "
+                "OR r.mode IS NOT o.mode OR r.symbol IS NOT o.symbol OR r.side IS NOT o.side "
+                "OR r.discrepancy IS NOT NULL OR r.stage NOT IN "
+                "('FILLED_VERIFIED','PARTIAL_TERMINAL_VERIFIED')) "
+                "GROUP BY o.client_order_id ORDER BY COALESCE(r.checked_at,''),MIN(o.id) LIMIT ?",
+                (mode, cutoff, cutoff, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def upsert_fill_reconciliation(self, row: dict) -> None:
         cols = ("client_order_id", "mode", "symbol", "side", "exchange_order_id", "exchange_status",

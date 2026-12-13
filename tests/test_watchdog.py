@@ -160,6 +160,53 @@ async def test_verify_safe_to_resume_fails_when_open_orders_raises(monkeypatch):
     assert "open-order verification failed" in detail
 
 
+@pytest.mark.parametrize("orders", [None, {"invalid": "response"}, ["invalid"], [{"symbol": "BTCUSDT"}]])
+async def test_verify_safe_to_resume_rejects_malformed_or_unowned_orders(monkeypatch, orders):
+    from types import SimpleNamespace
+
+    async def snapshot(mode):
+        return {"usdt_cash": "10", "total_usdt": "10"}
+
+    class Client:
+        async def open_orders(self):
+            return orders
+
+    monkeypatch.setattr("app.trading.portfolio.portfolio_snapshot", snapshot)
+    monkeypatch.setattr(watchdog.storage, "all_positions", lambda: [])
+    monkeypatch.setattr(watchdog, "BinanceUSClient", Client)
+    monkeypatch.setattr(watchdog, "get_settings", lambda: SimpleNamespace(exchange_native_stops_enabled=False))
+    safe, _detail = await watchdog._verify_safe_to_resume("live")
+    assert safe is False
+
+
+async def test_verify_safe_to_resume_rejects_negative_stop_execution(monkeypatch):
+    from types import SimpleNamespace
+    from app.trading.protective_stops import stop_coid
+
+    async def snapshot(mode):
+        return {"usdt_cash": "10", "total_usdt": "10", "all_balances": {"ADA": "1"}}
+
+    position = {"symbol": "ADAUSDT", "mode": "live", "qty": "1", "entry_ts": "t1"}
+    order = {
+        "clientOrderId": stop_coid("pstop-", "ADAUSDT", "t1"), "symbol": "ADAUSDT",
+        "side": "SELL", "type": "STOP_LOSS", "status": "NEW", "origQty": "0.5",
+        "executedQty": "-0.5", "stopPrice": "1",
+    }
+    class Client:
+        async def open_orders(self):
+            return [order]
+
+    monkeypatch.setattr("app.trading.portfolio.portfolio_snapshot", snapshot)
+    monkeypatch.setattr(watchdog.storage, "all_positions", lambda: [position])
+    monkeypatch.setattr(watchdog, "BinanceUSClient", Client)
+    monkeypatch.setattr(watchdog, "get_settings", lambda: SimpleNamespace(
+        exchange_native_stops_enabled=True, exchange_stop_coid_prefix="pstop-",
+        exchange_stop_allowed=lambda _symbol: True,
+    ))
+    safe, _detail = await watchdog._verify_safe_to_resume("live")
+    assert safe is False
+
+
 @pytest.mark.asyncio
 async def test_verify_safe_to_resume_blocks_when_protective_stop_is_missing(monkeypatch):
     from types import SimpleNamespace

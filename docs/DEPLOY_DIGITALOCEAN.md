@@ -94,6 +94,25 @@ chain, HTTPS redirects, login and secure cookies, a real HTTPS `/healthz` 200,
 the loopback-only listener, and external port-8000 denial. An HTTP redirect from
 `curl -f http://127.0.0.1:8000/healthz` is not a successful HTTPS health check.
 
+### Private SSH tunnel alternative
+
+When a public domain is unavailable, an operator may separately approve a
+loopback-only TLS proxy using the uninstalled
+[private proxy template](../deploy/nginx/profitstream-private.conf.template).
+Provision a certificate valid for `localhost` from a private CA trusted by the
+operator's browser, replace both certificate path placeholders, and validate
+Nginx before installation. Protect the private key; do not use a browser
+certificate-warning bypass as verification. Set `BASE_URL=https://localhost:8443`,
+`FORCE_HTTPS=true`, and `AUTH_TRUSTED_PROXIES=127.0.0.1` in the preserved
+effective environment only through the approved deployment procedure.
+
+After separately authorized recovery, an authenticated operator can forward
+local port 8443 to the server's loopback proxy using SSH local forwarding and
+then connect to `https://localhost:8443`. Verify the SSH host key, certificate
+chain, login, secure cookies and protected routes. Both ports 8443 and 8000
+must remain closed externally. This is a private single-operator access path,
+not evidence that public HTTPS or certificate renewal is configured.
+
 ## 6. Enable app authentication (required)
 
 Set `SESSION_SECRET` and the proxy settings above in the effective service

@@ -116,7 +116,31 @@ async def test_scheduled_fill_reconciliation_uses_shared_safety_lock(monkeypatch
 
     assert acquired and acquired[0][0] == "live_buy_reconciliation"
     assert released == acquired
-    reconcile.assert_awaited_once_with(mode="live", limit=20)
+    reconcile.assert_awaited_once_with(mode="live", limit=20, orders_lookback=None)
+
+
+def test_legacy_reconciliation_selects_unverified_orders_beyond_recent_batch():
+    storage = fill_reconcile.storage
+    for index in range(25):
+        storage.record_order(mode="live", symbol="BTCUSDT", side="BUY", qty=1,
+                             price=100, client_order_id=f"legacy-{index}")
+    first = fill_reconcile._candidates("live", orders_lookback=None, limit=20)
+    assert len(first) == 20
+    for order in first:
+        storage.upsert_fill_reconciliation({
+            "client_order_id": order["client_order_id"], "mode": "live", "symbol": "BTCUSDT",
+            "side": "BUY", "stage": "FILLED_VERIFIED",
+        })
+    second = fill_reconcile._candidates("live", orders_lookback=None, limit=20)
+    assert len(second) == 5
+    assert not {order["client_order_id"] for order in first} & {order["client_order_id"] for order in second}
+
+
+def test_zero_lookback_does_not_select_all_historical_orders():
+    fill_reconcile.storage.record_order(
+        mode="live", symbol="BTCUSDT", side="BUY", qty=1, price=100, client_order_id="old-only"
+    )
+    assert fill_reconcile._candidates("live", orders_lookback=timedelta(0), limit=20) == []
 
 
 @pytest.mark.parametrize("quantity", [None, "bad", "NaN", "Infinity", "-1"])

@@ -75,6 +75,8 @@ def classify_open_orders(
             position_qty = Decimal(str(position.get("qty", "0")))
             if not all(value.is_finite() for value in (order_qty, executed_qty, stop_price, position_qty)):
                 raise ValueError("non-finite protective stop quantity")
+            if order_qty <= 0 or executed_qty < 0 or position_qty <= 0:
+                raise ValueError("invalid protective stop quantity")
             if stop_price <= 0:
                 raise ValueError("protective stop price must be positive")
             required_qty = position_qty

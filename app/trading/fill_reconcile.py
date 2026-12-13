@@ -122,18 +122,15 @@ def summarize_trades(trades: list[dict], order_id: Any) -> dict:
             "fills": verified_fills}
 
 
-def _candidates(mode: str, *, orders_lookback: timedelta, limit: int) -> list[dict]:
+def _candidates(mode: str, *, orders_lookback: timedelta | None, limit: int) -> list[dict]:
     intents = storage.order_intents_for_reconciliation(mode, limit=limit)
     by_coid = {intent["client_order_id"]: dict(intent, source="intent") for intent in intents}
     # Orders booked before order_intents existed (or whose intent was resolved)
     # still deserve one independent check.
-    cutoff = (datetime.now(timezone.utc) - orders_lookback).isoformat()
-    for order in storage.recent_orders(limit=limit, mode=mode):
+    cutoff = (datetime.now(timezone.utc) - orders_lookback).isoformat() if orders_lookback is not None else None
+    for order in storage.unverified_orders_for_reconciliation(mode, cutoff=cutoff, limit=limit):
         coid = order.get("client_order_id")
-        if not coid or coid in by_coid or str(order.get("ts") or "") < cutoff:
-            continue
-        existing = storage.fill_reconciliation(coid)
-        if existing and existing["stage"] in TERMINAL_STAGES and not existing.get("discrepancy"):
+        if not coid or coid in by_coid:
             continue
         by_coid[coid] = {"client_order_id": coid, "mode": mode, "symbol": order["symbol"],
                          "side": order["side"], "status": "RECORDED", "updated_at": order["ts"],
@@ -307,7 +304,7 @@ async def reconcile_fills(
     *,
     client=None,
     halt_on_discrepancy: bool = True,
-    orders_lookback: timedelta = timedelta(days=7),
+    orders_lookback: timedelta | None = timedelta(days=7),
     limit: int = 200,
 ) -> dict:
     """Reconcile unresolved/unverified live orders. Paper mode has no exchange."""

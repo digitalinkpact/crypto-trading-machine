@@ -7,9 +7,11 @@ systemd, SSH files, the network or production.
 from __future__ import annotations
 
 import hashlib
+import fcntl
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -41,6 +43,156 @@ def test_service_binds_loopback_and_disables_uvicorn_proxy_rewriting():
     assert "--no-proxy-headers" in command
 
 
+def test_stopped_guard_requires_actual_inherited_lock(tmp_path, monkeypatch):
+    from scripts import deploy_gate
+
+    control = tmp_path / "control-state"
+    lock_path = tmp_path / "control-state.lock"
+    lock_path.touch(mode=0o600)
+    with lock_path.open("r+") as lock:
+        monkeypatch.setenv("PROFITSTREAM_STOP_GUARD_FD", str(lock.fileno()))
+        assert not deploy_gate._stopped_guard_lock_held(control)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        assert deploy_gate._stopped_guard_lock_held(control)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        assert not deploy_gate._stopped_guard_lock_held(control)
+
+
+@pytest.mark.parametrize("change", [None, "script", "dropin", "env", "path", "control_mode"])
+def test_guarded_active_watchdog_requires_verified_execution_context(tmp_path, monkeypatch, change):
+    from scripts import deploy_gate
+
+    app = tmp_path / "app"
+    scripts = app / "scripts"
+    scripts.mkdir(parents=True)
+    app.chmod(0o755)
+    scripts.chmod(0o755)
+    for name in ("watchdog.sh", "watchdog_control.sh"):
+        shutil.copy2(REPO / "scripts" / name, scripts / name)
+        (scripts / name).chmod(0o755 if name == "watchdog.sh" else 0o644)
+    control_dir = tmp_path / "control"
+    control_dir.mkdir(mode=0o700)
+    control = control_dir / "control-state"
+    control.write_text("stopped-v1\n")
+    control.chmod(0o600)
+    expected = str(scripts / "watchdog.sh")
+    properties = {
+        "ExecStart": f"{{ path={expected} ; argv[]={expected} ; ignore_errors=no ;",
+        "User": "root", "WorkingDirectory": str(app),
+        "Environment": "APP_ENV_FILE=/var/lib/crypto-bot/.env",
+        "FragmentPath": "/etc/systemd/system/crypto-bot-watchdog.service",
+    }
+    manager_env = ["LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin"]
+    if change == "script":
+        (scripts / "watchdog.sh").write_text("#!/bin/sh\nexit 0\n")
+    elif change == "dropin":
+        properties["DropInPaths"] = "/etc/systemd/system/override.conf"
+    elif change == "env":
+        properties["Environment"] += " WATCHDOG_CONTROL_STATE_FILE=/tmp/other"
+    elif change == "path":
+        manager_env.append("BASH_ENV=/tmp/untrusted")
+    elif change == "control_mode":
+        control.chmod(0o666)
+    monkeypatch.setattr(deploy_gate, "_stopped_guard_lock_held", lambda _control: True)
+    monkeypatch.setattr(deploy_gate, "_trusted_search_path", lambda _value: True)
+    monkeypatch.setattr(
+        deploy_gate, "_checked_systemctl",
+        lambda *args: "\n".join(manager_env) if args == ("show-environment",) else properties.get(args[2], ""),
+    )
+    assert deploy_gate._guarded_watchdog_safe(app, control) is (change is None)
+
+
+def test_active_timer_is_allowed_only_with_verified_guard(monkeypatch, tmp_path):
+    from scripts import deploy_gate
+
+    control = tmp_path / "control-state"
+    control.write_text("stopped-v1\n")
+    states = {
+        ("is-active", deploy_gate.SERVICE): "failed",
+        ("show", "-p", "MainPID", "--value", deploy_gate.SERVICE): "0",
+        ("show", "-p", "SubState", "--value", deploy_gate.SERVICE): "failed",
+        ("is-active", deploy_gate.WATCHDOG_TIMER): "active",
+        ("is-active", deploy_gate.WATCHDOG_SERVICE): "active",
+    }
+    monkeypatch.setattr(deploy_gate, "_systemctl", lambda *args: states.get(args, "unknown"))
+    monkeypatch.setattr(deploy_gate, "_guarded_watchdog_safe", lambda *_args: True)
+    gate = deploy_gate.Gate()
+    deploy_gate.check_operator_stop(gate, control, tmp_path)
+    assert gate.failures == []
+    monkeypatch.setattr(deploy_gate, "_guarded_watchdog_safe", lambda *_args: False)
+    gate = deploy_gate.Gate()
+    deploy_gate.check_operator_stop(gate, control, tmp_path)
+    assert gate.failures
+
+
+def test_failed_service_with_unstable_substate_is_not_stopped(monkeypatch, tmp_path):
+    from scripts import deploy_gate
+
+    control = tmp_path / "control-state"
+    control.write_text("stopped-v1\n")
+    states = {
+        ("is-active", deploy_gate.SERVICE): "failed",
+        ("show", "-p", "MainPID", "--value", deploy_gate.SERVICE): "0",
+        ("show", "-p", "SubState", "--value", deploy_gate.SERVICE): "auto-restart",
+        ("is-active", deploy_gate.WATCHDOG_TIMER): "inactive",
+        ("is-active", deploy_gate.WATCHDOG_SERVICE): "inactive",
+    }
+    monkeypatch.setattr(deploy_gate, "_systemctl", lambda *args: states.get(args, "unknown"))
+    gate = deploy_gate.Gate()
+    deploy_gate.check_operator_stop(gate, control, tmp_path)
+    assert gate.failures
+
+
+def test_guarded_active_timer_with_real_lock_descriptor(tmp_path, monkeypatch):
+    from scripts import deploy_gate, operator_control_attestation
+
+    app = tmp_path / "app"
+    scripts = app / "scripts"
+    scripts.mkdir(parents=True)
+    app.chmod(0o755)
+    scripts.chmod(0o755)
+    for name in ("watchdog.sh", "watchdog_control.sh"):
+        shutil.copy2(REPO / "scripts" / name, scripts / name)
+        (scripts / name).chmod(0o755 if name == "watchdog.sh" else 0o644)
+    control_dir = tmp_path / "control"
+    control_dir.mkdir(mode=0o700)
+    control = control_dir / "control-state"
+    control.write_text("stopped-v1\n")
+    control.chmod(0o600)
+    lock_path = Path(str(control) + ".lock")
+    lock_path.touch(mode=0o600)
+    expected = str(scripts / "watchdog.sh")
+    properties = {
+        "ExecStart": f"{{ path={expected} ; argv[]={expected} ; ignore_errors=no ;",
+        "User": "root", "WorkingDirectory": str(app),
+        "Environment": "APP_ENV_FILE=/var/lib/crypto-bot/.env",
+        "FragmentPath": "/etc/systemd/system/crypto-bot-watchdog.service",
+    }
+    manager_env = "LANG=C.UTF-8\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin"
+    monkeypatch.setattr(
+        deploy_gate, "_checked_systemctl",
+        lambda *args: manager_env if args == ("show-environment",) else properties.get(args[2], ""),
+    )
+    states = {
+        ("is-active", deploy_gate.SERVICE): "failed",
+        ("show", "-p", "MainPID", "--value", deploy_gate.SERVICE): "0",
+        ("show", "-p", "SubState", "--value", deploy_gate.SERVICE): "failed",
+        ("is-active", deploy_gate.WATCHDOG_TIMER): "active",
+        ("is-active", deploy_gate.WATCHDOG_SERVICE): "inactive",
+    }
+    monkeypatch.setattr(deploy_gate, "_systemctl", lambda *args: states.get(args, "unknown"))
+    monkeypatch.setattr(operator_control_attestation, "TRUSTED_UID", os.geteuid())
+    monkeypatch.setattr(deploy_gate, "_trusted_search_path", lambda _value: True)
+    with operator_control_attestation._control_lock(control, 1) as lock:
+        monkeypatch.setenv("PROFITSTREAM_STOP_GUARD_FD", str(lock.fileno()))
+        gate = deploy_gate.Gate()
+        deploy_gate.check_operator_stop(gate, control, app)
+        assert gate.failures == []
+    gate = deploy_gate.Gate()
+    deploy_gate.check_operator_stop(gate, control, app)
+    assert gate.failures
+
+
 def test_nginx_template_restricts_hosts_and_overwrites_forwarded_headers():
     template = (REPO / "deploy/nginx/profitstream.conf.template").read_text()
     assert "listen 80 default_server;" in template
@@ -49,6 +201,18 @@ def test_nginx_template_restricts_hosts_and_overwrites_forwarded_headers():
     assert "server_name __PUBLIC_HOST__;" in template
     assert "proxy_pass http://127.0.0.1:8000;" in template
     assert "proxy_set_header Host __PUBLIC_HOST__;" in template
+    assert "proxy_set_header X-Forwarded-For $remote_addr;" in template
+    assert "proxy_set_header X-Forwarded-Proto https;" in template
+    assert "proxy_add_x_forwarded_for" not in template
+
+
+def test_private_nginx_template_is_loopback_only_and_overwrites_forwarding():
+    template = (REPO / "deploy/nginx/profitstream-private.conf.template").read_text()
+    assert "listen 127.0.0.1:8443 ssl;" in template
+    assert "server_name localhost;" in template
+    assert "if ($host != localhost)" in template
+    assert "proxy_pass http://127.0.0.1:8000;" in template
+    assert "proxy_set_header Host localhost:8443;" in template
     assert "proxy_set_header X-Forwarded-For $remote_addr;" in template
     assert "proxy_set_header X-Forwarded-Proto https;" in template
     assert "proxy_add_x_forwarded_for" not in template
@@ -308,6 +472,7 @@ class Fixture:
             f'      ActiveState) cat "{self.fake_dir}/$5" 2>/dev/null || echo unknown ;;\n'
             f'      LoadState) cat "{self.fake_dir}/$5.load" 2>/dev/null || echo loaded ;;\n'
             f'      MainPID) cat "{self.fake_dir}/$5.mainpid" 2>/dev/null || echo 0 ;;\n'
+            f'      SubState) cat "{self.fake_dir}/$5.substate" 2>/dev/null || echo dead ;;\n'
             '      *) echo "unexpected systemctl $*" >&2; exit 99 ;;\n'
             '    esac ;;\n'
             '  *) echo "unexpected systemctl $*" >&2; exit 99 ;;\n'
@@ -336,6 +501,7 @@ class Fixture:
         (self.fake_dir / unit).write_text(state + "\n")
         (self.fake_dir / f"{unit}.load").write_text(load + "\n")
         (self.fake_dir / f"{unit}.mainpid").write_text(f"{pid}\n")
+        (self.fake_dir / f"{unit}.substate").write_text(("dead" if state == "inactive" else state) + "\n")
 
     def record_services(self, *, risk: str = "active", risk_load: str = "loaded", lines=None) -> None:
         default = [

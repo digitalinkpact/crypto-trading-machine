@@ -607,6 +607,27 @@ def read_only_state_snapshot(
                     _PENDING_INTENT_STATUSES,
                 )
             ]
+            unresolved_intents = [
+                dict(row) for row in connection.execute(
+                    "SELECT i.client_order_id,i.symbol,i.side,i.status FROM order_intents i "
+                    "LEFT JOIN fill_reconciliation r ON r.client_order_id=i.client_order_id "
+                    "WHERE i.mode='live' AND (i.status IN ('SUBMITTING','UNKNOWN','NEW','PARTIALLY_FILLED') "
+                    "OR (i.status='FILLED' AND i.recorded=0) OR r.client_order_id IS NULL "
+                    "OR r.discrepancy IS NOT NULL OR r.stage NOT IN "
+                    "('FILLED_VERIFIED','PARTIAL_TERMINAL_VERIFIED','CANCELED','EXPIRED',"
+                    "'EXCHANGE_REJECTED','NOT_ON_EXCHANGE')) ORDER BY i.updated_at"
+                )
+            ]
+            unresolved_intents.extend(
+                dict(row) for row in connection.execute(
+                    "SELECT o.client_order_id,o.symbol,o.side,'UNVERIFIED_RECORDED_ORDER' AS status "
+                    "FROM orders o LEFT JOIN fill_reconciliation r ON r.client_order_id=o.client_order_id "
+                    "WHERE o.mode='live' AND (o.client_order_id IS NULL OR o.client_order_id='' "
+                    "OR r.client_order_id IS NULL OR r.mode IS NOT o.mode OR r.symbol IS NOT o.symbol OR r.side IS NOT o.side "
+                    "OR r.discrepancy IS NOT NULL OR r.stage NOT IN "
+                    "('FILLED_VERIFIED','PARTIAL_TERMINAL_VERIFIED')) ORDER BY o.id"
+                )
+            )
             reconciliation_states = [
                 dict(row) for row in connection.execute(
                     "SELECT mode, symbol, status, reason FROM reconciliation_states "
@@ -644,6 +665,7 @@ def read_only_state_snapshot(
             "integrity_source": integrity_source,
             "user_version": user_version,
             "pending_intents": pending_intents,
+            "unresolved_intents": unresolved_intents,
             "reconciliation_states": reconciliation_states,
             "live_positions": live_positions,
             "fill_discrepancies": fill_discrepancies,
@@ -923,7 +945,10 @@ def _check_order_intents(snapshot: dict) -> Check:
             )
         else:
             problems.append("order_outcome_unknown is recorded")
-    intents = snapshot["pending_intents"]
+    intents = snapshot.get("unresolved_intents")
+    if not isinstance(intents, list):
+        return Check("order_intents", BLOCKED if problems else UNKNOWN,
+                     "; ".join(problems + ["unresolved order intents unavailable"]))
     if intents:
         listed = ", ".join(
             f"{row.get('symbol')} {row.get('side')} {row.get('status')} coid={row.get('client_order_id')}"

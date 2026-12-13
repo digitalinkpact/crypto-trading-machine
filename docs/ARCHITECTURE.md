@@ -217,6 +217,10 @@ for ownership review. A filled native stop is not booked when trade quantities,
 quote totals, or a single-asset commission cannot be verified; the affected
 position stays quarantined. Verified SELL recovery likewise requires a
 commission that can be valued and does not substitute a modeled fee.
+Recorded live orders without matching terminal exchange verification also block
+new BUY authorization. Scheduled fill reconciliation checks unresolved legacy
+orders in bounded batches across the full available ledger history; missing
+client order IDs and inaccessible exchange history still require review.
 
 ## 7. Watchdog and health
 

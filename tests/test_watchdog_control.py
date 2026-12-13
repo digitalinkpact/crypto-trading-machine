@@ -323,6 +323,67 @@ def test_guarded_watchdog_control_cannot_take_the_same_lock(monkeypatch, control
     assert attestation.guard(control, command) != 0
 
 
+def test_stopped_guard_keeps_watchdog_and_resume_blocked(monkeypatch, control_env, tmp_path):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    for key, value in control_env.items():
+        monkeypatch.setenv(key, value)
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    control.write_text("stopped-v1\n")
+    started, release = tmp_path / "deployment-started", tmp_path / "deployment-release"
+    command = [
+        sys.executable, "-c",
+        "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch();\n"
+        "while not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.01)",
+        str(started), str(release),
+    ]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        guarded = pool.submit(attestation.guard_stopped, control, command)
+        try:
+            _wait_for(started)
+            assert "OPERATOR_STATE_UNAVAILABLE" in _run(WATCHDOG, control_env).stdout
+            assert _calls(control_env) == []
+            assert control.read_text() == "stopped-v1\n"
+        finally:
+            release.touch()
+            assert guarded.result(timeout=10) == 0
+    assert control.read_text() == "stopped-v1\n"
+
+
+def test_stopped_guard_passes_locked_descriptor_to_child(monkeypatch, control_env):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    control.write_text("stopped-v1\n")
+    command = [sys.executable, "-c", (
+        "import fcntl,os,sys; fd=int(os.environ['PROFITSTREAM_STOP_GUARD_FD']); "
+        "assert os.path.samestat(os.fstat(fd),os.stat(sys.argv[1])); "
+        "fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)"
+    ), str(control) + ".lock"]
+    assert attestation.guard_stopped(control, command) == 0
+
+
+def test_stopped_guard_child_can_verify_inherited_lock(monkeypatch, control_env):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    control.write_text("stopped-v1\n")
+    command = [sys.executable, "-c", (
+        "import sys; from pathlib import Path; from scripts.deploy_gate import _stopped_guard_lock_held; "
+        "sys.exit(0 if _stopped_guard_lock_held(Path(sys.argv[1])) else 1)"
+    ), str(control)]
+    assert attestation.guard_stopped(control, command) == 0
+    assert Path(str(control) + ".lock").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("state", [None, "allowed-v1\n", "stopped-v1\nextra\n"])
+def test_stopped_guard_rejects_non_stopped_control(monkeypatch, control_env, state):
+    monkeypatch.setattr(attestation, "TRUSTED_UID", os.geteuid())
+    control = Path(control_env["WATCHDOG_CONTROL_STATE_FILE"])
+    if state is not None:
+        control.write_text(state)
+    with pytest.raises(attestation.AttestationError):
+        attestation.guard_stopped(control, [sys.executable, "-c", "raise SystemExit(0)"])
+    assert _calls(control_env) == []
+
+
 @pytest.mark.parametrize("operation", ["stop", "resume", "status"])
 def test_guarded_control_commands_fail_promptly_without_mutation(
     monkeypatch, control_env, operation,
