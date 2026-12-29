@@ -23,7 +23,7 @@ async def test_daily_buy_flows_through_risk_to_paper_fill_and_linked_audit(monke
     settings = Settings(_env_file=None).model_copy(update={
         "data_cache_dir": tmp_path,
         "paper_trading": True, "dry_run": True, "live_mode": False,
-        "ml_gate_enabled": False, "ml_learning_enabled": False,
+        "ml_gate_enabled": True, "ml_learning_enabled": False,
         "derivatives_data_enabled": False, "live_price_enabled": False,
         "dynamic_threshold_enabled": False, "aggressive_mode_enabled": False,
     })

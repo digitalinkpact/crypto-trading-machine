@@ -1956,63 +1956,7 @@ class Autopilot:
         # ML quality gate — load the learned model once per tick. Trades whose
         # predicted win-probability is below the threshold are skipped. Loaded
         # lazily so a freshly retrained model is picked up next tick.
-        ml_model = None
-        ml_model_version: Optional[int] = None
-        if s.ml_gate_enabled:
-            try:
-                artifact = storage.load_model_artifact("signal_quality_v1")
-                if artifact:
-                    ml_model = artifact["model"]
-                    ml_model_version = artifact.get("version")
-                    # A model from a past regime cannot safely approve a new
-                    # entry. Keep exits available, but block new BUYs until a
-                    # fresh artifact is available.
-                    age_h = _model_age_hours(artifact.get("trained_at"))
-                    if age_h is not None and age_h > s.ml_gate_max_model_age_hours:
-                        if self._ml_logged_version != -2:
-                            log.warning(
-                                "[ML_GATE] model v%s is stale (%.1fh > %dh) — gate "
-                                "blocks new BUYs until a fresher model trains",
-                                ml_model_version, age_h, s.ml_gate_max_model_age_hours,
-                            )
-                            self._ml_logged_version = -2
-                        ml_model = None
-                        self._set_entry_safety_halt(
-                            _ML_GATE_HALT_KEY,
-                            f"model v{ml_model_version} is stale ({age_h:.1f}h)",
-                        )
-                    # Log once per distinct version so retrains are visible
-                    # without spamming every tick.
-                    elif ml_model_version != self._ml_logged_version:
-                        metrics = artifact.get("metrics") or {}
-                        log.info(
-                            "[ML_GATE] model loaded: version=%s algo=%s trained=%s "
-                            "samples=%s auc=%.3f threshold=%.2f",
-                            ml_model_version,
-                            artifact.get("algorithm"),
-                            artifact.get("trained_at"),
-                            metrics.get("samples"),
-                            float(metrics.get("roc_auc", 0.0)),
-                            s.ml_gate_threshold,
-                        )
-                        self._ml_logged_version = ml_model_version
-                else:
-                    if self._ml_logged_version != -1:
-                        log.warning(
-                            "[ML_GATE] enabled but no trained model found "
-                            "(signal_quality_v1) — new BUYs blocked"
-                        )
-                        self._ml_logged_version = -1
-                    self._set_entry_safety_halt(
-                        _ML_GATE_HALT_KEY, "no trained signal_quality_v1 model"
-                    )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("ml gate model load failed: %s", exc)
-                ml_model = None
-                self._set_entry_safety_halt(_ML_GATE_HALT_KEY, f"model load failed: {exc}")
-            else:
-                if ml_model is not None:
-                    self._clear_entry_safety_halt(_ML_GATE_HALT_KEY)
+        ml_model, ml_model_version = self._load_ml_gate_model()
         # Per-tick gate telemetry (exposed via /metrics).
         gate_evaluated = 0
         gate_accepted = 0
@@ -2146,13 +2090,18 @@ class Autopilot:
                         "ML probability unavailable"
                         if ml_proba is None else f"invalid ML probability={ml_proba}"
                     )
-                    self._set_entry_safety_halt(_ML_GATE_HALT_KEY, reason)
+                    log.warning("[ML_GATE] advisory no-opinion for %s %s: %s", symbol, sig.action.value, reason)
+                    self._clear_entry_safety_halt(_ML_GATE_HALT_KEY)
                     if sig.action == SignalAction.BUY:
-                        _set_filter(symbol, "ml_gate", False, reason, sig)
-                        _finish(symbol, "ml_gate_unavailable", reason, submitted=False, sig=sig)
+                        _set_filter(
+                            symbol,
+                            "ml_gate",
+                            True,
+                            f"{reason}; advisory, continuing",
+                            sig,
+                        )
                     else:
-                        _bump("ml_gate_unavailable", symbol, reason)
-                    continue
+                        _bump("ml_gate_advisory", symbol, reason)
                 else:
                     gate_threshold = self._ml_gate_threshold_for_confidence(
                         sig.confidence,
@@ -3075,6 +3024,68 @@ class Autopilot:
                 total,
                 ", ".join(f"{k}={v}" for k, v in counter.most_common()),
             )
+
+    def _load_ml_gate_model(self) -> tuple[object | None, int | None]:
+        """Load the auxiliary quality model without freezing entries on absence.
+
+        Missing, stale, and broken model artifacts are advisory: the existing
+        strategy, risk, and live-safety gates remain authoritative.
+        """
+        s = get_settings()
+        if not s.ml_gate_enabled:
+            self._clear_entry_safety_halt(_ML_GATE_HALT_KEY)
+            return None, None
+
+        ml_model = None
+        ml_model_version: int | None = None
+        try:
+            artifact = storage.load_model_artifact("signal_quality_v1")
+            if not artifact:
+                if self._ml_logged_version != -1:
+                    log.warning(
+                        "[ML_GATE] enabled but no trained model found "
+                        "(signal_quality_v1) — advisory; existing gates remain in force"
+                    )
+                    self._ml_logged_version = -1
+                self._clear_entry_safety_halt(_ML_GATE_HALT_KEY)
+                return None, None
+
+            ml_model = artifact["model"]
+            ml_model_version = artifact.get("version")
+            age_h = _model_age_hours(artifact.get("trained_at"))
+            if age_h is not None and age_h > s.ml_gate_max_model_age_hours:
+                if self._ml_logged_version != -2:
+                    log.warning(
+                        "[ML_GATE] model v%s is stale (%.1fh > %dh) — advisory "
+                        "fail-open; existing gates remain in force",
+                        ml_model_version, age_h, s.ml_gate_max_model_age_hours,
+                    )
+                    self._ml_logged_version = -2
+                self._clear_entry_safety_halt(_ML_GATE_HALT_KEY)
+                return None, None
+
+            if ml_model_version != self._ml_logged_version:
+                metrics = artifact.get("metrics") or {}
+                log.info(
+                    "[ML_GATE] model loaded: version=%s algo=%s trained=%s "
+                    "samples=%s auc=%.3f threshold=%.2f",
+                    ml_model_version,
+                    artifact.get("algorithm"),
+                    artifact.get("trained_at"),
+                    metrics.get("samples"),
+                    float(metrics.get("roc_auc", 0.0)),
+                    s.ml_gate_threshold,
+                )
+                self._ml_logged_version = ml_model_version
+            self._clear_entry_safety_halt(_ML_GATE_HALT_KEY)
+            return ml_model, ml_model_version
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "[ML_GATE] model load failed: %s — advisory; existing gates remain in force",
+                exc,
+            )
+            self._clear_entry_safety_halt(_ML_GATE_HALT_KEY)
+            return None, None
 
     async def _atr_pct(self, symbol: str) -> Optional[float]:
         """Best-effort ATR% from cached daily OHLCV. None on any failure."""

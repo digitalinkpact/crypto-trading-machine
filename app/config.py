@@ -709,8 +709,9 @@ class Settings(BaseSettings):
 
     # ML quality gate — drop trades the learned model rates below this win-prob.
     # Closes the learning loop: realized win/loss outcomes train the model,
-    # which then filters live entry signals. When enabled, uncertainty blocks
-    # a new BUY rather than granting it permission.
+    # which then filters live entry signals. Missing, stale, or broken model
+    # artifacts are advisory and never freeze entries; only a valid model's
+    # low win-probability veto remains active.
     ml_gate_enabled: bool = True
     # NOTE (config-vs-behaviour): the LIVE per-signal gate in
     # autopilot._execute uses Autopilot._ml_gate_threshold_for_confidence, which

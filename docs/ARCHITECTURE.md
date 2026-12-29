@@ -82,7 +82,7 @@ resume after a restart without an operator action.
    - writes kv `profitstream_scan` (actions, highest score, BTC regime, breadth);
    - with `profitstream_use_legacy_agents=false` (default) ProfitStream is the **sole** signal source.
 5. `_execute(signals, allow_buys=not breaker_tripped)`:
-   - ML gate model load (stale > `ml_gate_max_model_age_hours` or missing → `ml_gate_unavailable`, fail-closed);
+   - ML gate model load (missing/stale/broken artifacts are advisory/fail-open; a valid model's low-probability vote is enforced);
    - `_entry_block_reason()` (baseline, breaker-check, filters, ML, emergency halt, tick protection) → BUYs disabled for the tick;
    - BUY gate chain, in order: confidence floor → ML probability → listed on Binance.US → drawdown/entry block → blocked symbol → already held (pyramid rules) → cooldown → stop-loss cooldown → `RiskManager.evaluate_entry` (max positions, max long exposure, loss-streak pause, sizing) → protective-stop feasibility → correlation basket → **BTC market regime** → **breadth** → per-symbol trend → cash available → funding → on-chain → order book → `_place_buy`.
 6. `_place_buy` → `_buy_order_plan` (LOT_SIZE rounding, MIN_NOTIONAL) → `_submit` (cross-process kv lock `order:<mode>:<symbol>:<side>`, refuses while an unresolved intent exists for that symbol/side) → `_submit_locked`:
@@ -299,5 +299,4 @@ service, manual starts, and already-open exchange orders are not disabled by it.
 
 - Breadth (`runner.run_all_agents`) fails closed unless **every** non-BTC universe symbol produced usable daily data, there are ≥ `breadth_min_symbols`, and the fraction above the breadth EMA ≥ `breadth_min_fraction`.
 - `_market_gate` blocks all new longs at BTC regime score ≤ −1 and on missing data; score 0 (sideways) is allowed but `_execute` raises the required entry score by `market_regime_sideways_score_bonus`.
-- The config comment on `ml_gate_max_model_age_hours` says a stale model makes the gate advisory; the code fails closed (blocks BUYs). The retrain job refreshes at 75% of the max age.
 - `max_position_pct` is reported by `scripts/inspect_trading_mode.py` but does not size entries; `rollback_position_pct` / `aggressive_position_pct` do.

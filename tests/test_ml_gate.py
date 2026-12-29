@@ -163,3 +163,95 @@ def test_model_age_hours_none_and_garbage_fail_safe():
     assert _model_age_hours(None) is None
     assert _model_age_hours("") is None
     assert _model_age_hours("not-a-date") is None
+
+
+def test_missing_ml_model_is_advisory(monkeypatch):
+    import app.trading.autopilot as autopilot_module
+
+    ap = Autopilot()
+    set_calls = []
+    clear_calls = []
+    monkeypatch.setattr(
+        autopilot_module.storage,
+        "load_model_artifact",
+        lambda _name: None,
+    )
+    monkeypatch.setattr(
+        ap,
+        "_set_entry_safety_halt",
+        lambda key, reason: set_calls.append((key, reason)),
+    )
+    monkeypatch.setattr(
+        ap,
+        "_clear_entry_safety_halt",
+        lambda key: clear_calls.append(key),
+    )
+
+    model, version = ap._load_ml_gate_model()
+
+    assert model is None
+    assert version is None
+    assert set_calls == []
+    assert clear_calls == [autopilot_module._ML_GATE_HALT_KEY]
+
+
+def test_stale_ml_model_is_advisory(monkeypatch):
+    import app.trading.autopilot as autopilot_module
+
+    ap = Autopilot()
+    set_calls = []
+    clear_calls = []
+    stale_stamp = (
+        datetime.now(timezone.utc) - timedelta(days=17)
+    ).isoformat()
+    monkeypatch.setattr(
+        autopilot_module.storage,
+        "load_model_artifact",
+        lambda _name: {
+            "model": object(),
+            "version": 7,
+            "trained_at": stale_stamp,
+            "algorithm": "logistic_regression",
+            "metrics": {"roc_auc": 0.5},
+        },
+    )
+    monkeypatch.setattr(
+        ap,
+        "_set_entry_safety_halt",
+        lambda key, reason: set_calls.append((key, reason)),
+    )
+    monkeypatch.setattr(
+        ap,
+        "_clear_entry_safety_halt",
+        lambda key: clear_calls.append(key),
+    )
+
+    model, version = ap._load_ml_gate_model()
+
+    assert model is None
+    assert version is None
+    assert set_calls == []
+    assert clear_calls == [autopilot_module._ML_GATE_HALT_KEY]
+
+
+def test_disabled_ml_gate_clears_stale_model_halt(monkeypatch):
+    import app.trading.autopilot as autopilot_module
+
+    ap = Autopilot()
+    clear_calls = []
+    monkeypatch.setattr(
+        autopilot_module,
+        "get_settings",
+        lambda: type("S", (), {"ml_gate_enabled": False})(),
+    )
+    monkeypatch.setattr(
+        ap,
+        "_clear_entry_safety_halt",
+        lambda key: clear_calls.append(key),
+    )
+
+    model, version = ap._load_ml_gate_model()
+
+    assert model is None
+    assert version is None
+    assert clear_calls == [autopilot_module._ML_GATE_HALT_KEY]
