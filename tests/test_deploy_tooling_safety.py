@@ -734,7 +734,13 @@ def test_gate_offers_no_way_to_skip_checks():
     result = subprocess.run([sys.executable, str(GATE), "--help"], capture_output=True, text=True, timeout=30)
     options = set(re.findall(r"--[a-z][a-z-]*", result.stdout)) - {"--help"}
     assert options == {"--target", "--backup-dir", "--app-dir", "--env-file", "--control-file",
-                       "--proc-root", "--verify-running"}
+                       "--proc-root", "--verify-running", "--operator-resumed"}
+
+
+def test_operator_resumed_cannot_change_predeployment_gate(gate):
+    result = gate.run(None, "--operator-resumed")
+    assert result.returncode == 2
+    assert "--operator-resumed requires --verify-running" in result.stderr
     source = GATE.read_text()
     for mutating in ('"fetch"', '"merge",', '"checkout"', '"reset"', '"clean"', '"stash"', '"restart"',
                      '"start"', '"stop"', "write_text(", "write_bytes(", "unlink(", "os.remove", "shutil"):
@@ -875,6 +881,22 @@ def test_verify_running_requires_the_previously_running_risk_service(gate):
     _verify_fails(gate, "crypto-bot-risk.service is not verifiably running the approved release")
 
 
+@pytest.mark.parametrize("blocker", [None, "pending", "timer", "buys"])
+def test_verify_running_explicit_operator_resume_keeps_recovery_and_buys_off(gate, blocker):
+    _deploy(gate)
+    gate.control.write_bytes(b"allowed-v1\n")
+    if blocker == "pending":
+        gate.control.with_name(gate.control.name + ".pending").touch()
+    elif blocker == "timer":
+        gate.service_state("crypto-bot-watchdog.timer", "active")
+    elif blocker == "buys":
+        gate.env_file.write_text("LIVE_BUYS_ENABLED=true\n")
+
+    result = gate.run(None, "--verify-running", "--operator-resumed")
+
+    assert result.returncode == (0 if blocker is None else 1), result.stdout + result.stderr
+
+
 def test_verify_running_rejects_unexpected_risk_service(gate):
     gate.record_services(risk="inactive")
     _deploy(gate, risk_running=True)
@@ -996,8 +1018,11 @@ def test_runbook_orders_the_release_transition():
         'watchdog_control.sh" resume',
         "systemctl start crypto-bot-watchdog.timer",
     ]
-    positions = [text.index(step) for step in steps]
+    recovery = text.index("## 13. Re-enable automatic recovery")
+    positions = [text.index(step, recovery if step == 'watchdog_control.sh" resume' else 0)
+                 for step in steps]
     assert positions == sorted(positions), list(zip(steps, positions))
+    assert text.index("operator_control_attestation guard -- systemctl start") < positions[5]
     assert "pgrep -af 'app.main:app|app.trading.risk_loop'" in _section(text, 8)
     assert "BOT_REVISION" in _section(text, 12) and "not** evidence" in _section(text, 12)
 

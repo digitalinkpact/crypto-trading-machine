@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from app.config import get_settings, running_under_pytest
 from app.trading.win_rate import is_bookkeeping_exit
@@ -450,6 +450,13 @@ class Storage:
             self._wal_initialized = True
         c.execute("PRAGMA foreign_keys=ON;")
         return c
+
+    @contextmanager
+    def keep_wal_available(self) -> Iterator[None]:
+        """Keep WAL sidecars available for online readers without holding a transaction."""
+        with self._new_connection() as connection:
+            connection.execute("PRAGMA schema_version").fetchone()
+            yield
 
     def _init(self) -> None:
         with self._lock, self._conn() as c:

@@ -382,6 +382,15 @@ immediately send **protective SELLs**) → scheduler → ticks.
 The main service starts alone so its startup migrations finish before any
 other process opens the database.
 
+If the installed unit's `ExecCondition` requires `allowed-v1`, obtain explicit
+approval to resume operator control for the buys-off start. With both watchdog
+units still inactive, use `bash "$APP/scripts/watchdog_control.sh" resume`, then
+start the main service under
+`"$APP/.venv/bin/python" -m scripts.operator_control_attestation guard -- systemctl start crypto-bot.service`.
+Do not edit or override the systemd condition. Keep the watchdog timer stopped
+through postflight and run `--verify-running --operator-resumed` under the same
+guard (only wrap the fast running-process check, not the longer readiness scan).
+
 ```bash
 systemctl start crypto-bot
 sleep 20
@@ -427,6 +436,12 @@ runuser -u cryptobot -- env APP_ENV_FILE=/var/lib/crypto-bot/.env "$APP/.venv/bi
 capture time; it does not prove the live database is currently consistent. The
 checker is intended to scan only the backup (subject to the pathname limitation
 below); the `database` condition stays `UNKNOWN` without the backup.
+The live trading state is sampled after the backup scan. Main service startup
+keeps a SQLite connection open without a read transaction so live WAL snapshots
+can be taken between writes. For a backup scan longer than 60 seconds, an
+operator can run the checker as root with the same `APP_ENV_FILE` and options
+so it can read the authoritative watchdog state after the scan rather than
+relying on an expired attestation.
 
 The backup path and all its parent directories must be controlled by trusted
 operators and must not be changed, replaced, remounted or written during the
@@ -480,7 +495,10 @@ The checker never attaches `logs/uvicorn.log`.
 was to the target; `crypto-bot` is active with a MainPID that started after
 that move, from `$APP`; `crypto-bot-risk` matches its recorded state (running
 the same way, or still stopped); no app process older than the move survives;
-the watchdog is still held stopped; `LIVE_BUYS_ENABLED` is still false. A
+the watchdog timer and recovery service are inactive, with no pending control
+transition; `LIVE_BUYS_ENABLED` is still false. Without `--operator-resumed`,
+the marker must still be `stopped-v1`. With it, the marker must be `allowed-v1`
+from the separately approved start. A
 logged `BOT_REVISION` is **not** evidence of the loaded code — the app reads
 `git rev-parse HEAD` when it logs, so an old process would print the new hash.
 
@@ -493,7 +511,7 @@ quarantine, reconciliation record or unresolved order intent;
 
 ## 13. Re-enable automatic recovery
 
-Only after §12 passes:
+Only after §12 passes (skip `resume` if it was already done in §11):
 
 ```bash
 bash "$APP/scripts/watchdog_control.sh" resume     # authorizes recovery; does not start anything

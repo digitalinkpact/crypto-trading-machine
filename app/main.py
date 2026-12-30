@@ -104,8 +104,9 @@ def _process_lock(directory):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     with _process_lock(get_settings().data_cache_dir):
-        async with _app_lifespan(app):
-            yield
+        with storage.keep_wal_available():
+            async with _app_lifespan(app):
+                yield
 
 
 @asynccontextmanager

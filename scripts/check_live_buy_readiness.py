@@ -585,7 +585,23 @@ def read_only_state_snapshot(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Read every persisted record the live-BUY gates depend on, read-only."""
     try:
-        with _snapshot_connection(db_path) as (connection, _path):
+        checked_version = None
+        if integrity_db is None:
+            quick_check, integrity_source = None, None
+            integrity_error = (
+                "integrity not verified: the checker only intends to scan a backup; "
+                "supply --integrity-db with a recent standalone backup"
+            )
+        else:
+            with _snapshot_connection(db_path) as (connection, _):
+                checked_version = connection.execute("PRAGMA user_version").fetchone()[0]
+            quick_check, integrity_error, integrity_source = read_integrity_check(
+                db_path, integrity_db, checked_version,
+            )
+
+        # A large backup scan can outlast the live heartbeat freshness window.
+        with _snapshot_connection(db_path) as (connection, _):
+            read_mode = "wal-snapshot" if connection.in_transaction else "immutable"
             connection.row_factory = sqlite3.Row
             missing = [name for name in _REQUIRED_TABLES if name not in _tables(connection)]
             if missing:
@@ -646,18 +662,11 @@ def read_only_state_snapshot(
                     "WHERE mode='live' AND discrepancy IS NOT NULL ORDER BY checked_at DESC"
                 )
             ]
-        if integrity_db is None:
+        if checked_version is not None and checked_version != user_version:
             quick_check, integrity_source = None, None
-            integrity_error = (
-                "integrity not verified: the checker only intends to scan a backup; "
-                "supply --integrity-db with a recent standalone backup"
-            )
-        else:
-            quick_check, integrity_error, integrity_source = read_integrity_check(
-                db_path, integrity_db, user_version,
-            )
+            integrity_error = "live database schema user_version changed during the integrity check"
         return {
-            "read_mode": "immutable" if _file_identity(Path(f"{_path}-wal")) is None else "wal-snapshot",
+            "read_mode": read_mode,
             "kv": kv,
             "kv_corrupt": kv_corrupt,
             "quick_check": quick_check,

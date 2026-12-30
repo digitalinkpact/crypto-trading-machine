@@ -18,7 +18,7 @@ control lock and a verified stop-aware watchdog execution context.
 After startup, `--verify-running` checks that crypto-bot (and crypto-bot-risk,
 if it was running before the deployment) are active with a MainPID that started
 after HEAD moved to the target, from the app directory, that no older app
-process survives, and that the watchdog is still held stopped. A logged
+process survives, and that automatic watchdog recovery is inactive. A logged
 revision is not used: the app reads `git rev-parse HEAD` at call time, so an
 old process would report the new hash.
 
@@ -489,7 +489,7 @@ def check_transition_services(gate: Gate, app_dir: Path, backup_dir: Path, proc_
 
 def check_running(
     gate: Gate, app_dir: Path, target: str, backup_dir: Path, env_file: Path,
-    control_file: Path, proc_root: Path,
+    control_file: Path, proc_root: Path, *, operator_resumed: bool = False,
 ) -> None:
     """After startup: every safety-critical process runs the approved release."""
     if not gate.result(
@@ -514,10 +514,22 @@ def check_running(
                 "no modified tracked files", "tracked files are modified or git status failed")
     check_live_buys(gate, app_dir, env_file, target)
     gate.result(
-        _regular_file(control_file) and control_file.read_bytes() == b"stopped-v1\n",
-        "watchdog recovery is still held stopped during verification",
-        "watchdog control is not 'stopped'; resume only after this verification passes",
+        not os.path.lexists(Path(f"{control_file}.pending")),
+        "no watchdog control transition is pending",
+        "watchdog control transition is incomplete (.pending exists)",
     )
+    if operator_resumed:
+        gate.result(
+            _regular_file(control_file) and control_file.read_bytes() == b"allowed-v1\n",
+            "operator resumed control for the buys-off start",
+            "watchdog control is not 'allowed' for the explicitly resumed start",
+        )
+    else:
+        gate.result(
+            _regular_file(control_file) and control_file.read_bytes() == b"stopped-v1\n",
+            "watchdog recovery is still held stopped during verification",
+            "watchdog control is not 'stopped'; resume only after this verification passes",
+        )
     for unit in (WATCHDOG_TIMER, WATCHDOG_SERVICE):
         state = _systemctl("is-active", unit)
         gate.result(state == "inactive", f"{unit} is inactive", f"{unit} is {state or 'unknown'}, expected inactive")
@@ -631,12 +643,18 @@ def main(argv: list[str] | None = None) -> int:
         "--verify-running", action="store_true",
         help="post-startup mode: verify the services run the approved release (does not replace the pre-transition gate)",
     )
+    parser.add_argument(
+        "--operator-resumed", action="store_true",
+        help="with --verify-running, verify an explicitly resumed buys-off start while watchdog units remain inactive",
+    )
     args = parser.parse_args(argv)
+    if args.operator_resumed and not args.verify_running:
+        parser.error("--operator-resumed requires --verify-running")
     gate = Gate()
     try:
         if args.verify_running:
             check_running(gate, args.app_dir, args.target, args.backup_dir, args.env_file,
-                          args.control_file, args.proc_root)
+                          args.control_file, args.proc_root, operator_resumed=args.operator_resumed)
         else:
             check_revision(gate, args.app_dir, args.target, args.backup_dir)
             check_worktree(gate, args.app_dir, args.target, args.backup_dir)

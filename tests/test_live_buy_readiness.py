@@ -1117,6 +1117,26 @@ def test_snapshot_error_keeps_sqlite_message(monkeypatch, db):
     assert "DatabaseError" in error and "database disk image is malformed" in error
 
 
+def test_snapshot_reads_live_state_after_backup_scan(monkeypatch, db):
+    store, path = db
+    store.kv_set("autopilot_last_completed_tick", "before")
+
+    def scan(_live, _backup, _version):
+        store.kv_set("autopilot_last_completed_tick", "after")
+        return ["ok"], None, "backup.db"
+
+    monkeypatch.setattr(readiness, "read_integrity_check", scan)
+    with store.keep_wal_available():
+        snapshot, error = read_only_state_snapshot(path, path.parent / "backup.db")
+        assert error is None
+        assert snapshot["read_mode"] == "wal-snapshot"
+        assert snapshot["kv"]["autopilot_last_completed_tick"] == "after"
+        assert snapshot["quick_check"] == ["ok"]
+
+    snapshot, error = read_only_state_snapshot(path)
+    assert error is None
+    assert snapshot["read_mode"] == "immutable"
+
 def test_main_reports_integrity_and_uses_root_attestation(monkeypatch, capsys, tmp_path, trusted_uid):
     store = Storage(tmp_path / "trading.db")
     _seed_clean(store)
