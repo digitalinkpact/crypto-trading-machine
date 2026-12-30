@@ -36,6 +36,17 @@ _GIT_ENV = {
 }
 
 
+def test_readonly_preflight_uses_guarded_sqlite_snapshot():
+    preflight = (REPO / "scripts" / "preflight_readonly.sh").read_text()
+
+    assert "from scripts.check_live_buy_readiness import _snapshot_connection" in preflight
+    assert "with _snapshot_connection(db)" in preflight
+    assert 'sqlite3.connect(f"file:{db}?mode=ro"' not in preflight
+    assert 'c.execute("PRAGMA journal_mode")' not in preflight
+    assert "journal_mode_family_from_header" in preflight
+    assert 'PYTHONDONTWRITEBYTECODE=1' in preflight
+
+
 def test_service_binds_loopback_and_disables_uvicorn_proxy_rewriting():
     unit = (REPO / "deploy/systemd/crypto-bot.service").read_text()
     command = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
@@ -235,12 +246,14 @@ def test_service_guard_requires_exact_control_state(tmp_path, state, allowed):
 
 
 def test_preflight_database_probe_never_integrity_scans_live_state(tmp_path, monkeypatch, capsys):
+    from scripts.check_live_buy_readiness import _snapshot_connection
+
     script = (REPO / "scripts" / "preflight_readonly.sh").read_text()
     probe = script.split('db = Path(s.data_cache_dir)', 1)[1].split('print("\\n-- positions:")', 1)[0]
     db = tmp_path / "trading.db"
     with sqlite3.connect(db) as connection:
-        connection.execute("CREATE TABLE kv (key TEXT PRIMARY KEY)")
-        connection.execute("INSERT INTO kv VALUES ('saved')")
+        connection.execute("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        connection.execute("INSERT INTO kv VALUES ('saved', '{}')")
     connect = sqlite3.connect
     scans = []
 
@@ -258,7 +271,7 @@ def test_preflight_database_probe_never_integrity_scans_live_state(tmp_path, mon
 
     monkeypatch.setattr(sqlite3, "connect", guarded_connect)
     namespace = {
-        "Path": Path, "sqlite3": sqlite3,
+        "Path": Path, "sqlite3": sqlite3, "_snapshot_connection": _snapshot_connection,
         "s": SimpleNamespace(data_cache_dir=tmp_path, ledger_mode="live"),
     }
     try:
@@ -270,6 +283,8 @@ def test_preflight_database_probe_never_integrity_scans_live_state(tmp_path, mon
     assert "integrity_check: NOT CHECKED" in output
     assert "rows kv: 1" in output
     assert scans == []
+    assert not Path(f"{db}-wal").exists()
+    assert not Path(f"{db}-shm").exists()
 
 
 def _digest(root: Path) -> dict[str, str]:

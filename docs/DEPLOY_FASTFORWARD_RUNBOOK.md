@@ -198,6 +198,62 @@ another; record PID, PPID, start time, command, CPU, RSS, open source,
 destination and WAL descriptors, destination size and I/O counters; compare
 over a bounded interval; escalate if it does not progress.
 
+## 6a. Read-only historical order evidence audit
+
+This audit can run before database writes are approved. It uses the same pinned
+SQLite snapshot reader as the readiness checker and performs only Binance.US
+order/trade lookups. It does not import the persistence layer, write
+`fill_reconciliation`, or alter orders, intents, positions, services, or BUY
+controls. Keep the report private because it contains client order IDs.
+
+```bash
+umask 077
+runuser -u cryptobot -- env APP_ENV_FILE=/var/lib/crypto-bot/.env \
+  "$APP/.venv/bin/python" -m scripts.audit_live_order_evidence \
+  --database "$DB" --verify-exchange | tee "$BK/order-evidence-audit.json"
+```
+
+The command is sequential and rate-limited; allow it to finish. Review every
+result, especially `UNVERIFIED`, `NOT_ON_EXCHANGE`, and any `discrepancy`.
+`FILLED_VERIFIED` with no discrepancy requires the exchange order identity and
+executed quantity to match the order's trade records and local ledger quantity.
+An absent order lookup is not treated as proof for an order older than the
+retention margin.
+This audit is evidence only; it does not authorize or perform reconciliation
+writes. Preserve the report alongside the backup and independently review it
+before any persistence step.
+
+## 6b. Explicitly approved evidence-only persistence
+
+This is a production database write, separate from deployment and service
+startup. Require explicit operator approval for the exact order set, a current
+verified backup, a stopped service, `LIVE_BUYS_ENABLED=false`, and a fresh
+read-only audit with no discrepancies. The tested writer refuses stale or
+incomplete reports, changed local orders, existing reconciliation rows, and
+any result other than `FILLED_VERIFIED`.
+
+Run only from a reviewed, tested code copy containing
+`scripts.persist_verified_order_evidence`; do not add unreviewed files to the
+production checkout merely to run it. The audit report and backup directory
+must remain private.
+
+```bash
+test "$(systemctl is-active crypto-bot.service 2>/dev/null || true)" = inactive
+test "$(bash /root/watchdog_control.sh status)" = stopped
+grep -qx 'LIVE_BUYS_ENABLED=false' /var/lib/crypto-bot/.env
+env APP_ENV_FILE=/var/lib/crypto-bot/.env PYTHONPATH="$AUDIT_CODE_ROOT" \
+  "$APP/.venv/bin/python" -m scripts.persist_verified_order_evidence \
+  --database "$DB" --report "$BK/order-evidence-audit.json" \
+  --expected-orders "$EXPECTED_ORDER_COUNT" --apply \
+  --confirm-service-stopped --confirm-live-buys-disabled \
+  2>&1 | tee "$BK/order-evidence-persistence.log"
+```
+
+The command inserts only `FILLED_VERIFIED` rows into `fill_reconciliation` in
+one transaction. It does not update orders, intents, positions, halts, KV,
+services, or BUY controls. A successful backfill does not authorize a service
+start, deployment, or live BUYs; continue through the separate gates below.
+
 ## 7. Migration rehearsal on an isolated copy
 
 The target's startup migrations run automatically when the service starts. They

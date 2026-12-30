@@ -3,8 +3,8 @@
 #
 #   bash scripts/preflight_readonly.sh 2>&1 | tee /root/preflight-$(date -u +%Y%m%dT%H%M%SZ).log
 #
-# Never writes git, .env, systemd, the database, or exchange state. The DB is
-# opened with SQLite mode=ro; Binance.US calls are account/openOrders/ticker
+# Never writes git, .env, systemd, the database, or exchange state. The DB uses
+# the descriptor-pinned snapshot reader; Binance.US calls are account/openOrders/ticker
 # only. Secret-looking lines in unit files are redacted; keys are never printed.
 # It does not call /health (that route writes a probe row) and keeps the app
 # logger off logs/uvicorn.log. GIT_OPTIONAL_LOCKS=0 stops `git status` from
@@ -95,7 +95,7 @@ echo "-- variable names present:"; grep -oE '^\s*[A-Z_][A-Z0-9_]*=' "$ENV_FILE" 
 echo "-- mode overrides in unit environment:"; systemctl show crypto-bot -p Environment | grep -oE '(TRADING_MODE|LIVE_MODE|PAPER_TRADING|DRY_RUN|LIVE_BUYS_ENABLED)=[^ ]*'
 
 section "effective settings + DB + exchange (python, read-only, as $APP_USER)"
-runuser -u "$APP_USER" -- env APP_ENV_FILE="$ENV_FILE" "$PY" - <<'PYEOF'
+runuser -u "$APP_USER" -- env APP_ENV_FILE="$ENV_FILE" PYTHONDONTWRITEBYTECODE=1 "$PY" - <<'PYEOF'
 import asyncio, json, logging, os, sqlite3, sys
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -106,6 +106,7 @@ import app.logging_setup as _logging_setup
 _logging_setup._CONFIGURED = True
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
 from app.config import Settings
+from scripts.check_live_buy_readiness import _snapshot_connection
 
 env = Path(os.environ["APP_ENV_FILE"])
 s = Settings(_env_file=env)
@@ -142,89 +143,94 @@ for side in ("-wal", "-shm"):
     print(f"   {p.name}: {p.stat().st_size if p.exists() else 'absent'}")
 if not db.exists():
     raise SystemExit("FATAL: ledger database not found — STOP CONDITION")
-c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
-c.row_factory = sqlite3.Row
+with db.open("rb") as source:
+    header = source.read(20)
+if header[:16] != b"SQLite format 3\x00":
+    raise SystemExit("FATAL: invalid SQLite database header — STOP CONDITION")
+journal_header = header[18:20]
+journal_family = {b"\x01\x01": "non-WAL", b"\x02\x02": "WAL"}.get(journal_header, "unknown")
+print("journal_mode_family_from_header:", journal_family)
 print("integrity_check: NOT CHECKED here; use a standalone backup with --integrity-db")
-print("journal_mode:", c.execute("PRAGMA journal_mode").fetchone()[0])
-tables = [r[0] for r in c.execute("select name from sqlite_master where type='table'")]
-for t in ("positions", "orders", "closed_trades", "order_intents", "trade_audit", "tick_runs", "kv"):
-    if t in tables:
-        print(f"   rows {t}: {c.execute(f'select count(*) from {t}').fetchone()[0]}")
+with _snapshot_connection(db) as (c, _snapshot_path):
+    c.row_factory = sqlite3.Row
+    tables = [r[0] for r in c.execute("select name from sqlite_master where type='table'")]
+    for t in ("positions", "orders", "closed_trades", "order_intents", "trade_audit", "tick_runs", "kv"):
+        if t in tables:
+            print(f"   rows {t}: {c.execute(f'select count(*) from {t}').fetchone()[0]}")
 
-print("\n-- positions:")
-for r in c.execute("select symbol, mode, qty, entry_price, entry_ts from positions order by mode, symbol"):
-    print("  ", dict(r))
-if "order_intents" in tables:
-    print("-- unresolved order intents:")
-    for r in c.execute("select client_order_id, mode, symbol, side, qty, status, recorded, updated_at from order_intents "
-                       "where status in ('SUBMITTING','UNKNOWN','NEW','PARTIALLY_FILLED') or (status='FILLED' and recorded=0)"):
+    print("\n-- positions:")
+    for r in c.execute("select symbol, mode, qty, entry_price, entry_ts from positions order by mode, symbol"):
         print("  ", dict(r))
+    if "order_intents" in tables:
+        print("-- unresolved order intents:")
+        for r in c.execute("select client_order_id, mode, symbol, side, qty, status, recorded, updated_at from order_intents "
+                           "where status in ('SUBMITTING','UNKNOWN','NEW','PARTIALLY_FILLED') or (status='FILLED' and recorded=0)"):
+            print("  ", dict(r))
 
-def kv(key):
-    row = c.execute("select value from kv where key=?", (key,)).fetchone()
-    if row is None:
-        return "<MISSING>"
-    try:
-        return json.loads(row[0])
-    except ValueError:
-        return f"<UNPARSEABLE {len(row[0])} bytes>"
-
-print("\n-- safety state (kv):")
-for k in ("drawdown_halt", "emergency_halt", "tick_protection", "entry_status", "baseline_unavailable",
-          "order_outcome_unknown", "circuit_breaker_check_failed", "exchange_filters_unavailable",
-          "ml_gate_unavailable", "accounting_status"):
-    print(f"   {k}: {json.dumps(kv(k), default=str)[:400]}")
-print("\n-- heartbeats (kv):")
-now_ts = datetime.now(timezone.utc).timestamp()
-for k in ("process_started_at", "autopilot_last_success", "autopilot_last_completed_tick",
-          "risk_loop_last_run", "risk_loop_last_attempt", "risk_loop_status"):
-    v = kv(k)
-    age = f" age_s={now_ts - v:.0f}" if isinstance(v, (int, float)) else ""
-    print(f"   {k}: {json.dumps(v, default=str)[:300]}{age}")
-hs = kv("health_status")
-if isinstance(hs, dict):
-    print("   health_status:", json.dumps({k: hs.get(k) for k in (
-        "checked_at", "ts", "scheduler_alive", "risk_loop_alive", "trade_loop_alive",
-        "binance_alive", "rest_alive", "websocket_alive", "emergency_halt")}, default=str))
-else:
-    print("   health_status:", hs)
-ap = kv("autopilot_state")
-if isinstance(ap, dict):
-    print("   autopilot_state:", json.dumps({k: ap.get(k) for k in (
-        "running", "mode", "started_at", "starting_balance_usdt", "last_tick_at",
-        "last_action", "last_error", "trades_executed")}, default=str))
-else:
-    print("   autopilot_state:", ap)
-scan = kv("profitstream_scan")
-if isinstance(scan, dict):
-    print("   profitstream_scan:", json.dumps({k: scan.get(k) for k in (
-        "timestamp", "btc_regime_label", "market_allowed", "breadth", "actions",
-        "highest_score", "score_threshold", "qualified_buy_candidates")}, default=str)[:800])
-if "tick_runs" in tables:
-    print("-- last ticks:")
-    for r in c.execute("select started_at, completed_at, mode, source, status from tick_runs order by started_at desc limit 5"):
-        print("  ", dict(r))
-if "ml_models" in tables:
-    print("-- ML models:")
-    for r in c.execute("select name, version, trained_at, algorithm from ml_models"):
+    def kv(key):
+        row = c.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return "<MISSING>"
         try:
-            age = (datetime.now(timezone.utc) - datetime.fromisoformat(r["trained_at"]).astimezone(timezone.utc)).total_seconds() / 3600
-        except (TypeError, ValueError):
-            age = None
-        print("  ", dict(r), "age_h:", None if age is None else round(age, 1))
-if "trade_audit" in tables:
-    print("-- trade_audit last 24h by outcome:")
-    for r in c.execute("select mode, signal, final_outcome, count(*) n from trade_audit "
-                       "where ts >= datetime('now','-1 day') group by 1,2,3 order by n desc limit 20"):
-        print("  ", dict(r))
-if "orders" in tables:
-    print("-- last 8 orders:")
-    cols = [r[1] for r in c.execute("pragma table_info(orders)")]
-    want = [x for x in ("ts", "created_at", "mode", "symbol", "side", "qty", "price", "status", "client_order_id") if x in cols]
-    for r in c.execute(f"select {','.join(want)} from orders order by rowid desc limit 8"):
-        print("  ", dict(r))
-live_positions = {r["symbol"]: float(r["qty"]) for r in c.execute("select symbol, qty from positions where mode='live'")}
-c.close()
+            return json.loads(row[0])
+        except ValueError:
+            return f"<UNPARSEABLE {len(row[0])} bytes>"
+
+    print("\n-- safety state (kv):")
+    for k in ("drawdown_halt", "emergency_halt", "tick_protection", "entry_status", "baseline_unavailable",
+              "order_outcome_unknown", "circuit_breaker_check_failed", "exchange_filters_unavailable",
+              "ml_gate_unavailable", "accounting_status"):
+        print(f"   {k}: {json.dumps(kv(k), default=str)[:400]}")
+    print("\n-- heartbeats (kv):")
+    now_ts = datetime.now(timezone.utc).timestamp()
+    for k in ("process_started_at", "autopilot_last_success", "autopilot_last_completed_tick",
+              "risk_loop_last_run", "risk_loop_last_attempt", "risk_loop_status"):
+        v = kv(k)
+        age = f" age_s={now_ts - v:.0f}" if isinstance(v, (int, float)) else ""
+        print(f"   {k}: {json.dumps(v, default=str)[:300]}{age}")
+    hs = kv("health_status")
+    if isinstance(hs, dict):
+        print("   health_status:", json.dumps({k: hs.get(k) for k in (
+            "checked_at", "ts", "scheduler_alive", "risk_loop_alive", "trade_loop_alive",
+            "binance_alive", "rest_alive", "websocket_alive", "emergency_halt")}, default=str))
+    else:
+        print("   health_status:", hs)
+    ap = kv("autopilot_state")
+    if isinstance(ap, dict):
+        print("   autopilot_state:", json.dumps({k: ap.get(k) for k in (
+            "running", "mode", "started_at", "starting_balance_usdt", "last_tick_at",
+            "last_action", "last_error", "trades_executed")}, default=str))
+    else:
+        print("   autopilot_state:", ap)
+    scan = kv("profitstream_scan")
+    if isinstance(scan, dict):
+        print("   profitstream_scan:", json.dumps({k: scan.get(k) for k in (
+            "timestamp", "btc_regime_label", "market_allowed", "breadth", "actions",
+            "highest_score", "score_threshold", "qualified_buy_candidates")}, default=str)[:800])
+    if "tick_runs" in tables:
+        print("-- last ticks:")
+        for r in c.execute("select started_at, completed_at, mode, source, status from tick_runs order by started_at desc limit 5"):
+            print("  ", dict(r))
+    if "ml_models" in tables:
+        print("-- ML models:")
+        for r in c.execute("select name, version, trained_at, algorithm from ml_models"):
+            try:
+                age = (datetime.now(timezone.utc) - datetime.fromisoformat(r["trained_at"]).astimezone(timezone.utc)).total_seconds() / 3600
+            except (TypeError, ValueError):
+                age = None
+            print("  ", dict(r), "age_h:", None if age is None else round(age, 1))
+    if "trade_audit" in tables:
+        print("-- trade_audit last 24h by outcome:")
+        for r in c.execute("select mode, signal, final_outcome, count(*) n from trade_audit "
+                           "where ts >= datetime('now','-1 day') group by 1,2,3 order by n desc limit 20"):
+            print("  ", dict(r))
+    if "orders" in tables:
+        print("-- last 8 orders:")
+        cols = [r[1] for r in c.execute("pragma table_info(orders)")]
+        want = [x for x in ("ts", "created_at", "mode", "symbol", "side", "qty", "price", "status", "client_order_id") if x in cols]
+        for r in c.execute(f"select {','.join(want)} from orders order by rowid desc limit 8"):
+            print("  ", dict(r))
+    live_positions = {r["symbol"]: float(r["qty"]) for r in c.execute("select symbol, qty from positions where mode='live'")}
 
 async def exchange():
     from app.exchange.client import BinanceUSClient

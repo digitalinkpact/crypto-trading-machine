@@ -22,12 +22,29 @@ from app.logging_setup import get_logger
 from app.trading.execution_context import position_guards
 
 from .models import Order, OrderSide, OrderStatus, OrderType
+from .rate_limiter import RateLimiter
 from .telemetry import exchange_telemetry
 
 log = get_logger(__name__)
 _inflight_guarded_calls: set[object] = set()
 _inflight_guarded_calls_lock = threading.Lock()
 _guarded_tasks: set[asyncio.Task] = set()
+exchange_rate_limiter = RateLimiter(rate=10, per=1.0, weight_limit=6000)
+_READ_ONLY_OPERATIONS = frozenset({
+    "account", "klines", "ticker_price", "order_book", "trade_fees",
+    "open_orders", "my_trades", "order_confirmation",
+})
+_OPERATION_WEIGHTS = {
+    "account": 20,
+    "trade_fees": 20,
+    "order_confirmation": 4,
+    "klines": 2,
+    "ticker_price": 2,
+    "my_trades": 5,
+    "place_order": 1,
+    "place_stop_loss": 1,
+    "cancel_order": 1,
+}
 # Operations whose failure can leave a specific order's outcome unknown. Only
 # these are tied to a managed-position guard (begin/shield/quarantine), and only
 # through their explicit `symbol=` keyword. Read-only account, ticker, market
@@ -36,6 +53,36 @@ _guarded_tasks: set[asyncio.Task] = set()
 _ORDER_OUTCOME_OPERATIONS = frozenset({
     "place_order", "place_stop_loss", "cancel_order", "order_confirmation",
 })
+
+
+def _request_weight(operation: str, kwargs: dict[str, Any]) -> int:
+    if operation == "klines":
+        limit = kwargs.get("limit", 500)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("klines limit must be a positive integer")
+        if limit <= 100:
+            return 1
+        if limit <= 500:
+            return 2
+        if limit <= 1000:
+            return 5
+        if limit <= 5000:
+            return 10
+        raise ValueError("klines limit exceeds the exchange maximum")
+    if operation == "my_trades" and not kwargs.get("orderId"):
+        return 20
+    if operation == "open_orders":
+        return 6 if kwargs.get("symbol") else 80
+    if operation == "order_book":
+        limit = kwargs.get("limit", 10)
+        if limit <= 100:
+            return 5
+        if limit <= 500:
+            return 25
+        if limit <= 1000:
+            return 50
+        return 250
+    return _OPERATION_WEIGHTS.get(operation, 1)
 
 
 class InvalidOrderResponse(ValueError):
@@ -188,6 +235,7 @@ class BinanceUSClient:
             else None
         )
         client_order_id = kwargs.get("newClientOrderId") or kwargs.get("origClientOrderId")
+        weight = _request_weight(operation, kwargs)
         if guard is None and (
             operation in {"place_stop_loss", "cancel_order"}
             or (operation == "place_order" and kwargs.get("side") == OrderSide.SELL.value)
@@ -228,12 +276,20 @@ class BinanceUSClient:
 
         if guard is None:
             try:
-                result = await asyncio.to_thread(func, *args, **kwargs)
+                async def invoke():
+                    return await asyncio.to_thread(func, *args, **kwargs)
+
+                if operation in _READ_ONLY_OPERATIONS:
+                    result = await exchange_rate_limiter.run_with_retries(invoke, weight=weight)
+                else:
+                    await exchange_rate_limiter.acquire(weight)
+                    result = await invoke()
             except Exception as exc:
                 exchange_telemetry.record(operation, asyncio.get_running_loop().time() - started, exc)
                 raise
             exchange_telemetry.record(operation, asyncio.get_running_loop().time() - started)
             return validate_result(result)
+        await exchange_rate_limiter.acquire(weight)
         guard.begin(operation, client_order_id)
         worker_token = object()
         with _inflight_guarded_calls_lock:
