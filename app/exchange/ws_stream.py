@@ -11,6 +11,10 @@ Design notes:
     every actively-traded symbol, so we never have to manage per-symbol subs.
   * Best-effort and self-healing: reconnects with capped backoff. If the socket
     is down, `get_fresh()` returns None and callers fall back to REST.
+  * Prices age from the exchange event time (`E`), not receive time; frames
+    without a valid event time, delayed beyond the stale window or dated in the
+    future are dropped. A connected socket that goes silent for the stale
+    window is torn down and reconnected.
   * Lives in `app/exchange/` because it is the ONLY layer allowed to talk to the
     exchange directly (websocket included).
 """
@@ -33,6 +37,9 @@ log = get_logger(__name__)
 # All-market mini-ticker array stream. One frame carries every symbol's 24h
 # rolling stats; field `c` is the last (close) price, `s` is the symbol.
 _STREAM_PATH = "/ws/!miniTicker@arr"
+# Exchange event times further ahead of the local clock than this are treated
+# as untrustworthy (clock skew or a malformed frame) and dropped.
+_MAX_FUTURE_SKEW_SECONDS = 5.0
 
 
 class LivePriceCache:
@@ -45,6 +52,8 @@ class LivePriceCache:
         self._running = False
         self._connected = False
         self._last_msg_at: float = 0.0
+        self._last_event_lag: Optional[float] = None
+        self._rejected_items = 0
         self._reconnect_attempts = 0
 
     # ── lifecycle ────────────────────────────────────────────────────────
@@ -97,6 +106,9 @@ class LivePriceCache:
                                if self._last_msg_at else None),
             "last_update_at": (datetime.fromtimestamp(self._last_msg_at, timezone.utc).isoformat()
                                if self._last_msg_at else None),
+            "last_event_lag_s": (round(self._last_event_lag, 3)
+                                 if self._last_event_lag is not None else None),
+            "rejected_items": self._rejected_items,
             "reconnect_attempts": self._reconnect_attempts,
         }
 
@@ -110,9 +122,16 @@ class LivePriceCache:
                     self._connected = True
                     backoff = 1.0
                     log.info("live price stream connected")
-                    async for raw in ws:
-                        if not self._running:
-                            break
+                    # The all-market stream pushes roughly every second; an
+                    # open socket that goes silent for the stale-price window
+                    # is hung, so reconnect instead of serving stale prices.
+                    idle_limit = self._settings.live_price_max_age_seconds
+                    while self._running:
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=idle_limit)
+                        except asyncio.TimeoutError:
+                            raise ConnectionError(
+                                f"no market data for {idle_limit:.0f}s") from None
                         self._ingest(raw)
                     self._connected = False
                     if self._running:
@@ -139,21 +158,36 @@ class LivePriceCache:
         # `!miniTicker@arr` delivers a list; guard against single-object frames.
         items = payload if isinstance(payload, list) else [payload]
         now = time.time()
+        max_age = self._settings.live_price_max_age_seconds
         updated = False
         for item in items:
             if not isinstance(item, dict):
                 continue
             sym = item.get("s")
             last = item.get("c")
-            if not sym or last is None:
+            event_ms = item.get("E")
+            if not isinstance(sym, str) or not sym or last is None:
                 continue
             try:
                 price = Decimal(str(last))
-            except (InvalidOperation, ValueError):
+                event_at = float(event_ms) / 1000.0
+            except (InvalidOperation, ValueError, TypeError):
+                self._rejected_items += 1
                 continue
-            if price.is_finite() and price > 0:
-                self._prices[str(sym).upper()] = (price, now)
-                updated = True
+            lag = now - event_at
+            # Prices age from the exchange event time, so a delayed or replayed
+            # frame is never presented as current market data.
+            if (not price.is_finite() or price <= 0 or lag != lag
+                    or lag > max_age or lag < -_MAX_FUTURE_SKEW_SECONDS):
+                self._rejected_items += 1
+                continue
+            existing = self._prices.get(sym.upper())
+            event_at = min(event_at, now)
+            if existing is not None and existing[1] > event_at:
+                continue  # out-of-order frame; keep the newer price
+            self._prices[sym.upper()] = (price, event_at)
+            self._last_event_lag = lag
+            updated = True
         if updated:
             self._last_msg_at = now
 

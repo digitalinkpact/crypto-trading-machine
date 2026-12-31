@@ -107,7 +107,11 @@ class RateLimiter:
             except Exception as exc:
                 response = getattr(exc, "response", None)
                 status = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
-                if status != 429:
+                # Transport failures (connection reset, DNS, timeout) carry no
+                # HTTP response; the HTTP client raises them as OSError
+                # subclasses. Callers only route idempotent reads here.
+                transport = status is None and isinstance(exc, OSError)
+                if status != 429 and not transport:
                     raise
                 if attempt + 1 == attempts:
                     raise
@@ -120,7 +124,8 @@ class RateLimiter:
 
                 exchange_telemetry.record_retry()
                 log.warning(
-                    "Binance.US rate limit hit (429); retrying in %s seconds (attempt %s/%s)",
+                    "Binance.US %s; retrying in %s seconds (attempt %s/%s)",
+                    f"transport error ({type(exc).__name__})" if transport else "rate limit hit (429)",
                     delay,
                     attempt + 1,
                     attempts,

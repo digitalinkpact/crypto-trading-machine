@@ -62,6 +62,45 @@ async def test_retry_retries_only_http_429_and_propagates_final_error(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_retry_retries_transport_errors_but_not_other_failures(monkeypatch):
+    limiter = RateLimiter(rate=100, per=1)
+    monkeypatch.setattr("app.exchange.rate_limiter.asyncio.sleep", _no_wait)
+    calls = 0
+
+    async def reset_once():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionResetError("connection reset by peer")
+        return "ok"
+
+    assert await limiter.run_with_retries(reset_once) == "ok"
+    assert calls == 2
+
+    calls = 0
+
+    async def always_down():
+        nonlocal calls
+        calls += 1
+        raise TimeoutError("read timed out")
+
+    with pytest.raises(TimeoutError):
+        await limiter.run_with_retries(always_down)
+    assert calls == 3
+
+    calls = 0
+
+    async def invalid():
+        nonlocal calls
+        calls += 1
+        raise ValueError("bad payload")
+
+    with pytest.raises(ValueError):
+        await limiter.run_with_retries(invalid)
+    assert calls == 1
+
+
+@pytest.mark.asyncio
 async def test_retry_uses_retry_after_header(monkeypatch):
     limiter = RateLimiter(rate=100, per=1)
     delays: list[float] = []

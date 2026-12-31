@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -83,11 +84,50 @@ async def test_readiness_fails_closed_without_leaking_errors(ready, monkeypatch,
 
 def test_invalid_websocket_frames_do_not_refresh_market_data():
     cache = LivePriceCache()
-    for frame in ('[]', '{"s":"BTCUSDT","c":"NaN"}', '{"x":1}'):
+    now_ms = int(time.time() * 1000)
+    for frame in ('[]', f'{{"s":"BTCUSDT","c":"NaN","E":{now_ms}}}', '{"x":1}',
+                  '{"s":"BTCUSDT","c":"1"}',  # no exchange event time
+                  f'{{"s":"BTCUSDT","c":"1","E":{now_ms - 3_600_000}}}',  # delayed
+                  f'{{"s":"BTCUSDT","c":"1","E":{now_ms + 60_000}}}'):  # future
         cache._ingest(frame)
     assert cache.status()["last_update_at"] is None
-    cache._ingest('{"s":"BTCUSDT","c":"1"}')
+    assert cache.get_fresh("BTCUSDT") is None
+    cache._ingest(f'{{"s":"BTCUSDT","c":"2","E":{now_ms}}}')
+    cache._ingest(f'{{"s":"BTCUSDT","c":"1","E":{now_ms - 1000}}}')  # out of order
     assert cache.status()["last_update_at"] is not None
+    assert cache.get_fresh("BTCUSDT") == Decimal("2")
+
+
+@pytest.mark.asyncio
+async def test_silent_websocket_reconnects(monkeypatch):
+    settings = SimpleNamespace(binance_ws_url="wss://stream.binance.us:9443", live_price_enabled=True,
+                               live_price_max_age_seconds=0.05)
+    cache = LivePriceCache(settings)
+    connects = 0
+
+    class SilentSocket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def recv(self):
+            await asyncio.sleep(3600)
+
+    def connect(*args, **kwargs):
+        nonlocal connects
+        connects += 1
+        if connects >= 2:
+            cache._running = False
+        return SilentSocket()
+
+    monkeypatch.setattr("app.exchange.ws_stream.websockets.connect", connect)
+    cache._running = True
+    await asyncio.wait_for(cache._run(), timeout=5)
+    assert connects == 2
+    assert cache.status()["reconnect_attempts"] == 1
+    assert cache.connected is False
 
 
 def test_process_lock_blocks_other_process_and_releases(tmp_path):
