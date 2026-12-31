@@ -183,11 +183,16 @@ def _execution_overview(snapshot: dict | None) -> dict:
 def _render_execution_panel(overview: dict) -> str:
     latest = overview["latest_tick"] or {}
     decisions = latest.get("decisions", {})
+    reasons = latest.get("reasons") or []
+    outcome = ", ".join(reasons) or None
+    if latest.get("status") == "EXECUTED" and reasons == ["no_signals"]:
+        outcome = "Scan completed; no eligible BUY or SELL signals."
     values = {
         "Mode": overview["trading_mode"].upper(),
         "Mode agreement": "OK" if overview["mode_consistent"] else "ERROR",
         "Tick ID": latest.get("tick_id"),
         "Last tick result": latest.get("status"),
+        "Tick outcome": outcome,
         "Tick started": latest.get("started_at"),
         "Tick completed": latest.get("completed_at"),
         "Tick duration (seconds)": latest.get("duration_seconds"),
@@ -253,6 +258,12 @@ def _render_tick_diagnostics() -> tuple[str, str]:
     scan_html = ""
     if scan:
         breadth = scan.get("breadth") or {}
+        candidate_counts = ""
+        if "qualified_buy_candidates" in scan and "pending_buy_setups" in scan:
+            candidate_counts = (
+                f"<div>Qualified BUY candidates: {int(scan['qualified_buy_candidates'])}; "
+                f"pending BUY setups: {int(scan['pending_buy_setups'])}</div>"
+            )
         scan_html = (
             "<div class='card'><h2>Daily strategy scan</h2>"
             f"<div>Closed candle: {escape(str(scan.get('candle_close_at') or 'unavailable'))}</div>"
@@ -261,6 +272,7 @@ def _render_tick_diagnostics() -> tuple[str, str]:
             f"ready: {int(scan.get('usable_symbols', 0))}; "
             f"highest score: {int(scan.get('highest_score', 0))}/"
             f"{int(scan.get('score_threshold', 80))} required</div>"
+            f"{candidate_counts}"
             f"<div>BTC regime: {escape(str(scan.get('btc_regime_label', 'unknown')))}; "
             f"market policy allows entries: {'yes' if scan.get('market_allowed') else 'no'}; "
             f"strong bull required: {'yes' if scan.get('strong_bull_required') else 'no'}</div>"

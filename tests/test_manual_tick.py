@@ -139,7 +139,16 @@ async def test_manual_tick_rejects_cross_origin(tick_api, monkeypatch):
     tick.assert_not_awaited()
 
 
-async def test_dashboard_uses_persisted_execution_and_one_portfolio_read(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("status", "reasons", "expected_outcome"),
+    [
+        ("EXECUTED", ["no_signals"], "Scan completed; no eligible BUY or SELL signals."),
+        ("FAILED", ["no_signals", "tick_timeout"], "no_signals, tick_timeout"),
+    ],
+)
+async def test_dashboard_uses_persisted_execution_and_one_portfolio_read(
+    monkeypatch, tmp_path, status, reasons, expected_outcome,
+):
     from decimal import Decimal
     from app.config import Settings
     from app.storage.db import Storage
@@ -155,13 +164,16 @@ async def test_dashboard_uses_persisted_execution_and_one_portfolio_read(monkeyp
     store.record_tick_run({
         "tick_id": "verified-tick", "started_at": "2026-11-11T00:00:00+00:00",
         "completed_at": "2026-11-11T00:00:01+00:00", "mode": "paper", "source": "scheduled",
-        "status": "EXECUTED", "pairs_evaluated": 44, "duration_seconds": 1,
+        "status": status, "reasons": reasons, "pairs_evaluated": 44, "duration_seconds": 1,
         "decisions": {"BUY": 0, "SELL": 0, "HOLD": 44}, "orders_submitted": 0,
         "orders_filled": 0, "errors": [], "risk_rejections": {},
     })
+    store.kv_set("profitstream_scan", {"qualified_buy_candidates": 0, "pending_buy_setups": 0})
     html = await routes.dashboard()
     assert "RUN ONE TICK" in html and "verified-tick" in html
-    assert "SIMULATION" in html and "EXECUTED" in html
+    assert "SIMULATION" in html and status in html
+    assert f"<span>Tick outcome</span><b>{expected_outcome}</b>" in html
+    assert "Qualified BUY candidates: 0; pending BUY setups: 0" in html
     assert "every 15 minutes" not in html and "simulated $10,000" not in html
     snapshot.assert_awaited_once_with()
     tick.assert_not_awaited()

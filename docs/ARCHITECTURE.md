@@ -92,6 +92,11 @@ resume after a restart without an operator action.
    - only an exchange-confirmed fill is booked: `record_live_fill` at executed qty net of base-asset commission and average fill price; then `_place_protective_stop` (only if exchange-native stops are enabled for the symbol).
 7. `entry_status` kv is written in `finally` with the halt reasons for dashboards and the final gate.
 
+On the dashboard, an `EXECUTED` tick with “Scan completed; no eligible BUY
+or SELL signals” means the strategy ran, not that an order was placed. Check
+the daily scan's candidate counts, BTC regime, and breadth to distinguish
+no eligible setup from a failed tick.
+
 ### Sizing (`RiskManager.evaluate_entry`)
 
 `notional = min(equity × risk_per_trade_pct ÷ stop_loss_pct, equity × kelly_fraction_cap, equity × position_pct)`
